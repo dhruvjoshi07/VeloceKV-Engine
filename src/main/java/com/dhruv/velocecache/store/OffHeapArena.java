@@ -10,7 +10,20 @@ public final class OffHeapArena implements AutoCloseable {
     public record Pointer(int slabClass, int slabIndex, int offset, int length) {}
 
     private static final int SLAB_BYTES = 1 << 20;
-    private static final int[] SIZE_CLASSES = {64, 256, 1_024, 4_096, 16_384, 65_536};
+    private static final int[] SIZE_CLASSES = {
+            64, 256, 1_024, 4_096, 16_384, 65_536, 131_072, 262_144,
+            524_288, 1_048_576, 2_097_152, 4_194_304
+    };
+
+    private static final class LargeBlock {
+        final Arena arena;
+        final MemorySegment memory;
+
+        LargeBlock(int size) {
+            arena = Arena.ofShared();
+            memory = arena.allocate(size, 8);
+        }
+    }
 
     private static final class Slab {
         final MemorySegment memory;
@@ -53,21 +66,24 @@ public final class OffHeapArena implements AutoCloseable {
 
     private final Arena arena = Arena.ofShared();
     private final List<List<Slab>> slabs = new ArrayList<>();
+    private final List<LargeBlock> largeBlocks = new ArrayList<>();
     private boolean closed;
 
     public OffHeapArena() {
-        for (int i = 0; i <= SIZE_CLASSES.length; i++) slabs.add(new ArrayList<>());
+        for (int i = 0; i < SIZE_CLASSES.length; i++) slabs.add(new ArrayList<>());
     }
 
     public Pointer allocate(byte[] bytes) {
         ensureOpen();
         int sizeClass = classFor(bytes.length);
+        if (sizeClass == SIZE_CLASSES.length) return allocateLarge(bytes);
         List<Slab> classSlabs = slabs.get(sizeClass);
         Slab slab = null;
         int slabIndex = -1;
         int offset = -1;
         for (int i = 0; i < classSlabs.size(); i++) {
             Slab candidate = classSlabs.get(i);
+            if (sizeClass == SIZE_CLASSES.length && candidate.blockSize < bytes.length) continue;
             int allocatedOffset = candidate.allocateOffset();
             if (allocatedOffset >= 0) {
                 slab = candidate;
@@ -77,11 +93,8 @@ public final class OffHeapArena implements AutoCloseable {
             }
         }
         if (slab == null) {
-            int blockSize = sizeClass < SIZE_CLASSES.length
-                    ? SIZE_CLASSES[sizeClass]
-                    : alignedLargeBlockSize(bytes.length);
-            int slabSize = sizeClass == SIZE_CLASSES.length ? blockSize : SLAB_BYTES;
-            slab = new Slab(arena, blockSize, slabSize);
+            int blockSize = SIZE_CLASSES[sizeClass];
+            slab = new Slab(arena, blockSize, Math.max(SLAB_BYTES, blockSize));
             classSlabs.add(slab);
             slabIndex = classSlabs.size() - 1;
             offset = slab.allocateOffset();
@@ -94,6 +107,13 @@ public final class OffHeapArena implements AutoCloseable {
 
     public byte[] read(Pointer pointer) {
         ensureOpen();
+        if (pointer.slabClass == SIZE_CLASSES.length) {
+            LargeBlock block = largeBlock(pointer);
+            if (pointer.offset != 0 || pointer.length < 0 || pointer.length > block.memory.byteSize()) {
+                throw new IllegalArgumentException("Invalid off-heap pointer bounds");
+            }
+            return block.memory.asSlice(pointer.offset, pointer.length).toArray(ValueLayout.JAVA_BYTE);
+        }
         Slab slab = slab(pointer);
         if (pointer.length < 0 || !slab.isAllocated(pointer.offset)
                 || pointer.length > slab.blockSize
@@ -105,6 +125,15 @@ public final class OffHeapArena implements AutoCloseable {
 
     public void release(Pointer pointer) {
         ensureOpen();
+        if (pointer.slabClass == SIZE_CLASSES.length) {
+            LargeBlock block = largeBlock(pointer);
+            if (pointer.offset != 0 || pointer.length < 0 || pointer.length > block.memory.byteSize()) {
+                throw new IllegalArgumentException("Invalid off-heap pointer");
+            }
+            largeBlocks.set(pointer.slabIndex, null);
+            block.arena.close();
+            return;
+        }
         Slab slab = slab(pointer);
         if (!slab.isAllocated(pointer.offset)
                 || (long) pointer.offset + slab.blockSize > slab.memory.byteSize()) {
@@ -114,11 +143,12 @@ public final class OffHeapArena implements AutoCloseable {
     }
 
     public int getSlabCount() {
-        return slabs.stream().mapToInt(List::size).sum();
+        return slabs.stream().mapToInt(List::size).sum()
+                + (int) largeBlocks.stream().filter(java.util.Objects::nonNull).count();
     }
 
     private Slab slab(Pointer pointer) {
-        if (pointer.slabClass < 0 || pointer.slabClass >= slabs.size()) {
+        if (pointer.slabClass < 0 || pointer.slabClass >= SIZE_CLASSES.length) {
             throw new IllegalArgumentException("Invalid off-heap slab class");
         }
         List<Slab> classSlabs = slabs.get(pointer.slabClass);
@@ -126,6 +156,24 @@ public final class OffHeapArena implements AutoCloseable {
             throw new IllegalArgumentException("Invalid off-heap slab index");
         }
         return classSlabs.get(pointer.slabIndex);
+    }
+
+    private Pointer allocateLarge(byte[] bytes) {
+        int size = alignedLargeBlockSize(bytes.length);
+        LargeBlock block = new LargeBlock(size);
+        if (bytes.length > 0) block.memory.asSlice(0, bytes.length).copyFrom(MemorySegment.ofArray(bytes));
+        int index = largeBlocks.size();
+        largeBlocks.add(block);
+        return new Pointer(SIZE_CLASSES.length, index, 0, bytes.length);
+    }
+
+    private LargeBlock largeBlock(Pointer pointer) {
+        if (pointer.slabIndex < 0 || pointer.slabIndex >= largeBlocks.size()) {
+            throw new IllegalArgumentException("Invalid off-heap large block index");
+        }
+        LargeBlock block = largeBlocks.get(pointer.slabIndex);
+        if (block == null) throw new IllegalArgumentException("Off-heap large block was already released");
+        return block;
     }
 
     private static int classFor(int length) {
@@ -149,7 +197,9 @@ public final class OffHeapArena implements AutoCloseable {
     public void close() {
         if (!closed) {
             closed = true;
+            for (LargeBlock block : largeBlocks) if (block != null) block.arena.close();
             arena.close();
+            largeBlocks.clear();
             slabs.clear();
         }
     }

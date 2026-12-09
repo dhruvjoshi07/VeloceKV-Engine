@@ -30,4 +30,20 @@ class OffHeapArenaTest {
             }
         }
     }
+
+    @Test
+    void largeAllocationsSkipFreedSlotsThatAreTooSmall() {
+        try (OffHeapArena arena = new OffHeapArena()) {
+            OffHeapArena.Pointer smaller = arena.allocate(new byte[70_000]);
+            arena.release(smaller);
+
+            byte[] largerValue = new byte[150_000];
+            largerValue[largerValue.length - 1] = 42;
+            OffHeapArena.Pointer larger = arena.allocate(largerValue);
+
+            assertArrayEquals(largerValue, arena.read(larger));
+            assertThrows(IllegalArgumentException.class, () -> arena.read(smaller));
+            arena.release(larger);
+        }
+    }
 }

@@ -25,6 +25,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -36,6 +37,8 @@ public class ShardedStore implements AutoCloseable {
         final ShardExecutor executor;
         final OffHeapArena arena = new OffHeapArena();
         final Map<String, OffHeapEntry> entries = new HashMap<>();
+        final Map<String, Long> keyVersions = new HashMap<>();
+        final AtomicLong versionSequence = new AtomicLong();
 
         Shard(int id) {
             executor = new ShardExecutor(id);
@@ -47,6 +50,7 @@ public class ShardedStore implements AutoCloseable {
     private final AtomicLong totalCommands = new AtomicLong();
     private final AtomicLong usedMemoryBytes = new AtomicLong();
     private final Object memoryLock = new Object();
+    private final ReentrantReadWriteLock commandGate = new ReentrantReadWriteLock();
     private final long maxMemoryBytes;
     private final EvictionPolicy evictionPolicy;
     private final ScheduledExecutorService expiryExecutor;
@@ -100,7 +104,12 @@ public class ShardedStore implements AutoCloseable {
         if (shard.entries.remove(key, expected)) {
             usedMemoryBytes.addAndGet(-expected.estimatedBytes());
             shard.arena.release(expected.pointer());
+            markMutated(shard, key);
         }
+    }
+
+    private static void markMutated(Shard shard, String key) {
+        shard.keyVersions.put(key, shard.versionSequence.incrementAndGet());
     }
 
     private void putValue(Shard shard, String key, CacheValue value, long expiresAt,
@@ -116,6 +125,7 @@ public class ShardedStore implements AutoCloseable {
             OffHeapEntry old = shard.entries.put(key, replacement);
             usedMemoryBytes.addAndGet(estimatedBytes - (old == null ? 0 : old.estimatedBytes()));
             if (old != null) shard.arena.release(old.pointer());
+            markMutated(shard, key);
         }
     }
 
@@ -190,6 +200,14 @@ public class ShardedStore implements AutoCloseable {
             return base + set.set().stream().mapToLong(item -> item.length() * 2L + 16L).sum();
         }
         if (value instanceof ZSetVal zset) return base + zset.zset().size() * 96L;
+        if (value instanceof StreamVal stream) {
+            long entryBytes = stream.stream().entries().stream().mapToLong(entry -> {
+                long fields = entry.fields().entrySet().stream()
+                        .mapToLong(field -> (field.getKey().length() + field.getValue().length()) * 2L + 32L).sum();
+                return 32L + entry.id().toString().length() * 2L + fields;
+            }).sum();
+            return base + entryBytes;
+        }
         throw new IllegalArgumentException("Unsupported cache value type: " + value.getClass());
     }
 
@@ -544,13 +562,68 @@ public class ShardedStore implements AutoCloseable {
         return removed[0];
     }
 
+    public String xadd(String key, String requestedId, Map<String, String> fields) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
+            EventStream stream;
+            if (current == null) {
+                stream = new EventStream();
+            } else {
+                CacheValue value = readValue(shard, current);
+                if (!(value instanceof StreamVal streamValue)) throw new WrongTypeException();
+                stream = streamValue.stream();
+            }
+            String id = stream.add(requestedId, fields);
+            putValue(shard, key, new StreamVal(stream), current == null ? -1L : current.expiresAt(),
+                    current, true);
+            return id;
+        });
+    }
+
+    public int xlen(String key) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return 0;
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof StreamVal stream) return stream.stream().size();
+            throw new WrongTypeException();
+        });
+    }
+
+    public List<EventStream.Entry> xrange(String key, StreamId start, StreamId end, int count) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return List.of();
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof StreamVal stream) return stream.stream().range(start, end, count);
+            throw new WrongTypeException();
+        });
+    }
+
+    public List<EventStream.Entry> xread(String key, StreamId after, int count) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return List.of();
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof StreamVal stream) return stream.stream().readAfter(after, count);
+            throw new WrongTypeException();
+        });
+    }
+
     public int expireAt(String key, long expiresAt) {
         Shard shard = shardFor(key);
         return shard.executor.call(() -> {
             OffHeapEntry entry = getValidEntry(shard, key, false);
             if (entry == null) return 0;
             if (expiresAt <= System.currentTimeMillis()) removeEntry(shard, key, entry);
-            else entry.setExpiresAt(expiresAt);
+            else {
+                entry.setExpiresAt(expiresAt);
+                markMutated(shard, key);
+            }
             return 1;
         });
     }
@@ -561,8 +634,37 @@ public class ShardedStore implements AutoCloseable {
             OffHeapEntry entry = getValidEntry(shard, key, false);
             if (entry == null || entry.expiresAt() == -1L) return 0;
             entry.setExpiresAt(-1L);
+            markMutated(shard, key);
             return 1;
         });
+    }
+
+    public long keyVersion(String key) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            getValidEntry(shard, key, false);
+            return shard.keyVersions.getOrDefault(key, 0L);
+        });
+    }
+
+    public <T> T withCommandLock(Supplier<T> command) {
+        var lock = commandGate.readLock();
+        lock.lock();
+        try {
+            return command.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public <T> T executeAtomically(Supplier<T> transaction) {
+        var lock = commandGate.writeLock();
+        lock.lock();
+        try {
+            return transaction.get();
+        } finally {
+            lock.unlock();
+        }
     }
 
     public long ttl(String key, boolean milliseconds) {
@@ -645,39 +747,44 @@ public class ShardedStore implements AutoCloseable {
 
     private void activeExpireSweep() {
         if (closed.get()) return;
-        List<CompletableFuture<Void>> futures = new ArrayList<>();
-        for (Shard shard : shards) futures.add(shard.executor.submit(() -> {
-            boolean repeat;
-            do {
-                List<String> keys = new ArrayList<>(shard.entries.keySet());
-                if (keys.isEmpty()) return null;
-                int sampled = 0;
-                int expired = 0;
-                int count = Math.min(20, keys.size());
-                for (int i = 0; i < count; i++) {
-                    int selected = i + ThreadLocalRandom.current().nextInt(keys.size() - i);
-                    String sampledKey = keys.get(selected);
-                    keys.set(selected, keys.get(i));
-                    keys.set(i, sampledKey);
-                    String key = sampledKey;
-                    OffHeapEntry entry = shard.entries.get(key);
-                    if (entry == null) continue;
-                    sampled++;
-                    if (entry.isExpired()) {
-                        removeEntry(shard, key, entry);
-                        expired++;
+        var lock = commandGate.readLock();
+        lock.lock();
+        try {
+            List<CompletableFuture<Void>> futures = new ArrayList<>();
+            for (Shard shard : shards) futures.add(shard.executor.submit(() -> {
+                boolean repeat;
+                do {
+                    List<String> keys = new ArrayList<>(shard.entries.keySet());
+                    if (keys.isEmpty()) return null;
+                    int sampled = 0;
+                    int expired = 0;
+                    int count = Math.min(20, keys.size());
+                    for (int i = 0; i < count; i++) {
+                        int selected = i + ThreadLocalRandom.current().nextInt(keys.size() - i);
+                        String sampledKey = keys.get(selected);
+                        keys.set(selected, keys.get(i));
+                        keys.set(i, sampledKey);
+                        OffHeapEntry entry = shard.entries.get(sampledKey);
+                        if (entry == null) continue;
+                        sampled++;
+                        if (entry.isExpired()) {
+                            removeEntry(shard, sampledKey, entry);
+                            expired++;
+                        }
                     }
+                    repeat = sampled > 0 && expired * 4 > sampled;
+                } while (repeat && !shard.entries.isEmpty());
+                return null;
+            }));
+            for (CompletableFuture<Void> future : futures) {
+                try {
+                    await(future);
+                } catch (RuntimeException failure) {
+                    if (!closed.get()) System.err.println("Active expiry sweep failed: " + failure.getMessage());
                 }
-                repeat = sampled > 0 && expired * 4 > sampled;
-            } while (repeat && !shard.entries.isEmpty());
-            return null;
-        }));
-        for (CompletableFuture<Void> future : futures) {
-            try {
-                await(future);
-            } catch (RuntimeException failure) {
-                if (!closed.get()) System.err.println("Active expiry sweep failed: " + failure.getMessage());
             }
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -741,6 +848,18 @@ public class ShardedStore implements AutoCloseable {
                     writeString(output, pairs.get(i));
                     output.writeDouble(Double.parseDouble(pairs.get(i + 1)));
                 }
+            } else if (value instanceof StreamVal stream) {
+                output.writeByte(6);
+                List<EventStream.Entry> entries = stream.stream().entries();
+                output.writeInt(entries.size());
+                for (EventStream.Entry entry : entries) {
+                    writeString(output, entry.id().toString());
+                    output.writeInt(entry.fields().size());
+                    for (Map.Entry<String, String> field : entry.fields().entrySet()) {
+                        writeString(output, field.getKey());
+                        writeString(output, field.getValue());
+                    }
+                }
             } else {
                 throw new IllegalArgumentException("Unsupported cache value type: " + value.getClass());
             }
@@ -779,6 +898,20 @@ public class ShardedStore implements AutoCloseable {
                     SkipListZSet zset = new SkipListZSet();
                     for (int i = 0; i < count; i++) zset.add(readString(input), input.readDouble());
                     yield new ZSetVal(zset);
+                }
+                case 6 -> {
+                    int count = readCount(input);
+                    EventStream stream = new EventStream();
+                    for (int i = 0; i < count; i++) {
+                        String id = readString(input);
+                        int fieldCount = readCount(input);
+                        Map<String, String> fields = new LinkedHashMap<>();
+                        for (int j = 0; j < fieldCount; j++) {
+                            fields.put(readString(input), readString(input));
+                        }
+                        stream.add(id, fields);
+                    }
+                    yield new StreamVal(stream);
                 }
                 default -> throw new IllegalArgumentException("Unknown off-heap cache value type");
             };

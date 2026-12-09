@@ -4,16 +4,21 @@ import com.dhruv.velocecache.protocol.RespEncoder;
 import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
 import com.dhruv.velocecache.store.OutOfMemoryCommandException;
+import com.dhruv.velocecache.store.EventStream;
 import com.dhruv.velocecache.store.ShardedStore;
+import com.dhruv.velocecache.store.StreamId;
 import com.dhruv.velocecache.store.WrongTypeException;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
@@ -22,35 +27,221 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     private final ShardedStore store;
     private final AofLogger aofLogger;
     private final RdbSnapshotter snapshotter;
+    private final PubSubBroker pubSubBroker;
+    private final ClientSession session = new ClientSession();
 
     public CommandHandler(ShardedStore store) {
-        this(store, null, null);
+        this(store, null, null, new PubSubBroker());
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter) {
+        this(store, aofLogger, snapshotter, new PubSubBroker());
+    }
+
+    public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
+                          PubSubBroker pubSubBroker) {
         this.store = store;
         this.aofLogger = aofLogger;
         this.snapshotter = snapshotter;
+        this.pubSubBroker = java.util.Objects.requireNonNull(pubSubBroker);
     }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, List<String> cmd) {
         if (cmd.isEmpty()) return;
-        if (aofLogger != null && isMutation(cmd.get(0).toUpperCase(java.util.Locale.ROOT))) {
+        String op = cmd.get(0).toUpperCase(Locale.ROOT);
+        if (session.inPubSubMode() && !isAllowedInPubSubMode(op)) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "ERR Can't execute '" + op + "': only (P|S)SUBSCRIBE, "
+                    + "UNSUBSCRIBE, PING, QUIT allowed in this context"));
+            return;
+        }
+        if (op.equals("MULTI")) {
+            if (cmd.size() != 1) ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'multi'"));
+            else if (session.inTransaction()) ctx.write(RespEncoder.error(ctx.alloc(), "ERR MULTI calls can not be nested"));
+            else {
+                session.startTransaction();
+                ctx.write(RespEncoder.simpleString(ctx.alloc(), "OK"));
+            }
+            return;
+        }
+        if (op.equals("DISCARD")) {
+            if (cmd.size() != 1) ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'discard'"));
+            else if (!session.inTransaction()) ctx.write(RespEncoder.error(ctx.alloc(), "ERR DISCARD without MULTI"));
+            else {
+                session.clearTransaction();
+                ctx.write(RespEncoder.simpleString(ctx.alloc(), "OK"));
+            }
+            return;
+        }
+        if (op.equals("WATCH")) {
+            handleWatch(ctx, cmd);
+            return;
+        }
+        if (session.inTransaction() && !op.equals("EXEC")) {
+            if (op.equals("MULTI") || op.equals("DISCARD")) {
+                ctx.write(RespEncoder.error(ctx.alloc(), "ERR command not allowed inside MULTI"));
+            } else {
+                session.queue(cmd);
+                ctx.write(RespEncoder.simpleString(ctx.alloc(), "QUEUED"));
+            }
+            return;
+        }
+        if (op.equals("EXEC")) {
+            handleExec(ctx, cmd);
+            return;
+        }
+        if (op.equals("SUBSCRIBE")) {
+            handleSubscribe(ctx, cmd);
+            return;
+        }
+        if (op.equals("UNSUBSCRIBE")) {
+            handleUnsubscribe(ctx, cmd);
+            return;
+        }
+        if (op.equals("QUIT")) {
+            ctx.writeAndFlush(RespEncoder.simpleString(ctx.alloc(), "OK")).addListener(ChannelFutureListener.CLOSE);
+            return;
+        }
+
+        if (aofLogger != null && needsAofOrdering(op)) {
             synchronized (AOF_COMMAND_LOCK) {
-                handleCommand(ctx, cmd);
+                executeWithCommandGate(ctx, cmd, op);
             }
         } else {
-            handleCommand(ctx, cmd);
+            executeWithCommandGate(ctx, cmd, op);
         }
     }
 
-    private void handleCommand(ChannelHandlerContext ctx, List<String> cmd) {
-        if (cmd.isEmpty()) {
+    private void executeWithCommandGate(ChannelHandlerContext ctx, List<String> cmd, String op) {
+        ByteBuf response = op.equals("SAVE") || op.equals("BGREWRITEAOF")
+                ? store.executeAtomically(() -> executeCommand(ctx, cmd))
+                : store.withCommandLock(() -> executeCommand(ctx, cmd));
+        ctx.write(response);
+    }
+
+    private void handleWatch(ChannelHandlerContext ctx, List<String> cmd) {
+        if (session.inTransaction()) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "ERR WATCH inside MULTI is not allowed"));
             return;
         }
+        if (cmd.size() < 2) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'watch'"));
+            return;
+        }
+        store.executeAtomically(() -> {
+            for (String key : cmd.subList(1, cmd.size())) session.watch(key, store.keyVersion(key));
+            return null;
+        });
+        ctx.write(RespEncoder.simpleString(ctx.alloc(), "OK"));
+    }
+
+    private void handleExec(ChannelHandlerContext ctx, List<String> cmd) {
+        if (cmd.size() != 1) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'exec'"));
+            return;
+        }
+        if (!session.inTransaction()) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "ERR EXEC without MULTI"));
+            return;
+        }
+
+        java.util.function.Supplier<ByteBuf> execution = () -> {
+            try {
+                for (Map.Entry<String, Long> watched : session.watchedVersions().entrySet()) {
+                    if (store.keyVersion(watched.getKey()) != watched.getValue()) {
+                        return nilArray(ctx);
+                    }
+                }
+                List<ByteBuf> responses = new ArrayList<>();
+                for (List<String> queued : session.queuedCommands()) {
+                    responses.add(executeCommand(ctx, queued));
+                }
+                return encodeRawArray(ctx, responses);
+            } finally {
+                session.clearTransaction();
+            }
+        };
+        ByteBuf response;
+        if (aofLogger == null) {
+            response = store.executeAtomically(execution);
+        } else {
+            synchronized (AOF_COMMAND_LOCK) {
+                response = store.executeAtomically(execution);
+            }
+        }
+        ctx.write(response);
+    }
+
+    private static ByteBuf nilArray(ChannelHandlerContext ctx) {
+        ByteBuf response = ctx.alloc().buffer(5);
+        response.writeCharSequence("*-1\r\n", StandardCharsets.US_ASCII);
+        return response;
+    }
+
+    private static ByteBuf encodeRawArray(ChannelHandlerContext ctx, List<ByteBuf> values) {
+        int capacity = 32;
+        for (ByteBuf value : values) capacity = Math.addExact(capacity, value.readableBytes());
+        ByteBuf response = ctx.alloc().buffer(capacity);
+        response.writeCharSequence("*" + values.size() + "\r\n", StandardCharsets.US_ASCII);
+        try {
+            for (ByteBuf value : values) response.writeBytes(value, value.readerIndex(), value.readableBytes());
+        } finally {
+            for (ByteBuf value : values) value.release();
+        }
+        return response;
+    }
+
+    private void handleSubscribe(ChannelHandlerContext ctx, List<String> cmd) {
+        if (cmd.size() < 2) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'subscribe'"));
+            return;
+        }
+        for (String topic : cmd.subList(1, cmd.size())) {
+            pubSubBroker.subscribe(ctx.channel(), topic);
+            session.addSubscription(topic);
+            ctx.write(subscriptionResponse(ctx, "subscribe", topic, session.subscriptionCount()));
+        }
+    }
+
+    private void handleUnsubscribe(ChannelHandlerContext ctx, List<String> cmd) {
+        List<String> topics = cmd.size() == 1
+                ? new ArrayList<>(session.subscriptions())
+                : cmd.subList(1, cmd.size());
+        if (topics.isEmpty()) {
+            ctx.write(subscriptionResponse(ctx, "unsubscribe", null, 0));
+            return;
+        }
+        for (String topic : topics) {
+            pubSubBroker.unsubscribe(ctx.channel(), topic);
+            session.removeSubscription(topic);
+            ctx.write(subscriptionResponse(ctx, "unsubscribe", topic, session.subscriptionCount()));
+        }
+    }
+
+    private static ByteBuf subscriptionResponse(ChannelHandlerContext ctx, String kind, String topic, int count) {
+        List<ByteBuf> values = new ArrayList<>(3);
+        values.add(RespEncoder.bulkString(ctx.alloc(), kind));
+        values.add(RespEncoder.bulkString(ctx.alloc(), topic));
+        values.add(RespEncoder.integer(ctx.alloc(), count));
+        return encodeRawArray(ctx, values);
+    }
+
+    private static boolean isAllowedInPubSubMode(String command) {
+        return command.equals("SUBSCRIBE") || command.equals("UNSUBSCRIBE")
+                || command.equals("PING") || command.equals("QUIT");
+    }
+
+    private static boolean needsAofOrdering(String command) {
+        return isMutation(command) || command.equals("SAVE")
+                || command.equals("BGSAVE") || command.equals("BGREWRITEAOF");
+    }
+
+    private ByteBuf executeCommand(ChannelHandlerContext ctx, List<String> cmd) {
+        if (cmd.isEmpty()) {
+            return RespEncoder.error(ctx.alloc(), "ERR empty command");
+        }
         var alloc = ctx.alloc();
-        String op = cmd.get(0).toUpperCase();
+        String op = cmd.get(0).toUpperCase(Locale.ROOT);
 
         ByteBuf response;
         try {
@@ -63,9 +254,15 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 info.put("mode", "sharded");
                 yield RespEncoder.resp3Map(alloc, info);
             }
-            case "PING" -> cmd.size() > 1
-                    ? RespEncoder.bulkString(alloc, cmd.get(1))
-                    : RespEncoder.simpleString(alloc, "PONG");
+            case "PING" -> {
+                if (cmd.size() > 2) yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'ping'");
+                if (session.inPubSubMode()) {
+                    yield pubSubPing(ctx, cmd.size() == 2 ? cmd.get(1) : null);
+                }
+                yield cmd.size() > 1
+                        ? RespEncoder.bulkString(alloc, cmd.get(1))
+                        : RespEncoder.simpleString(alloc, "PONG");
+            }
             case "ECHO" -> cmd.size() < 2
                     ? RespEncoder.error(alloc, "ERR wrong number of arguments for 'echo'")
                     : RespEncoder.bulkString(alloc, cmd.get(1));
@@ -177,9 +374,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             }
             case "BGSAVE" -> {
                 if (snapshotter == null) yield RespEncoder.error(alloc, "ERR persistence is not configured");
-                var completion = aofLogger == null
-                        ? snapshotter.saveAsync(store)
-                        : backgroundSaveSnapshot();
+                var completion = backgroundSaveSnapshot();
                 completion.whenComplete((ignored, failure) -> {
                     if (failure != null) System.err.println("Background RDB save failed: " + failure.getMessage());
                 });
@@ -297,6 +492,56 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 if (cmd.size() < 3) yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'zrem'");
                 yield RespEncoder.integer(alloc, store.zrem(cmd.get(1), cmd.subList(2, cmd.size())));
             }
+            case "PUBLISH" -> {
+                if (cmd.size() != 3) yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'publish'");
+                yield RespEncoder.integer(alloc, pubSubBroker.publish(cmd.get(1), cmd.get(2)));
+            }
+            case "XADD" -> {
+                if (cmd.size() < 5 || (cmd.size() - 3) % 2 != 0) {
+                    yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'xadd'");
+                }
+                Map<String, String> fields = new LinkedHashMap<>();
+                for (int i = 3; i < cmd.size(); i += 2) fields.put(cmd.get(i), cmd.get(i + 1));
+                String id = store.xadd(cmd.get(1), cmd.get(2), fields);
+                if (aofLogger != null) {
+                    List<String> reconstruction = new ArrayList<>(cmd);
+                    reconstruction.set(2, id);
+                    aofLogger.append(reconstruction);
+                }
+                yield RespEncoder.bulkString(alloc, id);
+            }
+            case "XLEN" -> {
+                if (cmd.size() != 2) yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'xlen'");
+                yield RespEncoder.integer(alloc, store.xlen(cmd.get(1)));
+            }
+            case "XRANGE" -> {
+                if (cmd.size() != 4 && cmd.size() != 6) {
+                    yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'xrange'");
+                }
+                int count = 0;
+                if (cmd.size() == 6) {
+                    if (!cmd.get(4).equalsIgnoreCase("COUNT")) throw new IllegalArgumentException("syntax error");
+                    count = positiveCount(cmd.get(5));
+                }
+                List<EventStream.Entry> entries = store.xrange(cmd.get(1),
+                        rangeBound(cmd.get(2)), rangeBound(cmd.get(3)), count);
+                yield encodeStreamEntries(ctx, entries);
+            }
+            case "XREAD" -> {
+                int index = 1;
+                int count = 0;
+                if (index < cmd.size() && cmd.get(index).equalsIgnoreCase("COUNT")) {
+                    if (index + 1 >= cmd.size()) throw new IllegalArgumentException("COUNT requires a value");
+                    count = positiveCount(cmd.get(index + 1));
+                    index += 2;
+                }
+                if (index + 3 != cmd.size() || !cmd.get(index).equalsIgnoreCase("STREAMS")) {
+                    throw new IllegalArgumentException("syntax error");
+                }
+                List<EventStream.Entry> entries = store.xread(cmd.get(index + 1),
+                        StreamId.parse(cmd.get(index + 2)), count);
+                yield entries.isEmpty() ? nilArray(ctx) : encodeXRead(ctx, cmd.get(index + 1), entries);
+            }
             default -> RespEncoder.error(alloc, "ERR unknown command '" + op + "'");
             };
         } catch (WrongTypeException e) {
@@ -315,7 +560,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             System.err.println("Persistence write failed: " + e.getMessage());
         }
 
-        if (aofLogger != null && isMutation(op) && !op.equals("MSET") && response.isReadable()
+        if (aofLogger != null && isMutation(op) && !op.equals("MSET") && !op.equals("XADD") && response.isReadable()
                 && response.getByte(response.readerIndex()) != '-') {
             if (!op.equals("SET") || response.getByte(response.readerIndex()) == '+') {
                 try {
@@ -327,7 +572,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 }
             }
         }
-        ctx.write(response);
+        return response;
     }
 
     @Override
@@ -346,9 +591,60 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
         }
     }
 
+    private static int positiveCount(String value) {
+        int count = Integer.parseInt(value);
+        if (count <= 0) throw new IllegalArgumentException("COUNT must be positive");
+        return count;
+    }
+
+    private static StreamId rangeBound(String value) {
+        if (value.equals("-")) return new StreamId(0, 0);
+        if (value.equals("+")) return new StreamId(Long.MAX_VALUE, Long.MAX_VALUE);
+        return StreamId.parse(value);
+    }
+
+    private static ByteBuf pubSubPing(ChannelHandlerContext ctx, String message) {
+        return RespEncoder.array(ctx.alloc(), List.of("pong", message == null ? "" : message));
+    }
+
+    private static ByteBuf encodeStreamEntries(ChannelHandlerContext ctx, List<EventStream.Entry> entries) {
+        List<ByteBuf> encoded = new ArrayList<>(entries.size());
+        for (EventStream.Entry entry : entries) encoded.add(encodeStreamEntry(ctx, entry));
+        return encodeRawArray(ctx, encoded);
+    }
+
+    private static ByteBuf encodeStreamEntry(ChannelHandlerContext ctx, EventStream.Entry entry) {
+        List<String> fields = new ArrayList<>(entry.fields().size() * 2);
+        entry.fields().forEach((field, value) -> {
+            fields.add(field);
+            fields.add(value);
+        });
+        List<ByteBuf> encoded = new ArrayList<>(2);
+        encoded.add(RespEncoder.bulkString(ctx.alloc(), entry.id().toString()));
+        encoded.add(RespEncoder.array(ctx.alloc(), fields));
+        return encodeRawArray(ctx, encoded);
+    }
+
+    private static ByteBuf encodeXRead(ChannelHandlerContext ctx, String key, List<EventStream.Entry> entries) {
+        ByteBuf encodedEntries = encodeStreamEntries(ctx, entries);
+        List<ByteBuf> stream = new ArrayList<>(2);
+        stream.add(RespEncoder.bulkString(ctx.alloc(), key));
+        stream.add(encodedEntries);
+        List<ByteBuf> result = new ArrayList<>(1);
+        result.add(encodeRawArray(ctx, stream));
+        return encodeRawArray(ctx, result);
+    }
+
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         ctx.close();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        pubSubBroker.unsubscribeAll(ctx.channel());
+        session.clearSubscriptions();
+        super.channelInactive(ctx);
     }
 
     private static boolean isMutation(String command) {
@@ -356,7 +652,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             case "SET", "MSET", "INCR", "DECR", "DEL", "FLUSHALL",
                     "LPUSH", "RPUSH", "LPOP", "RPOP", "HSET", "HDEL",
                     "SADD", "SREM", "ZADD", "ZREM", "EXPIRE", "PEXPIRE",
-                    "PEXPIREAT", "PERSIST" -> true;
+                    "PEXPIREAT", "PERSIST", "XADD" -> true;
             default -> false;
         };
     }
@@ -364,7 +660,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     private java.util.concurrent.CompletableFuture<Void> backgroundSaveSnapshot() {
         return snapshotter.saveAsync(() -> {
             synchronized (AOF_COMMAND_LOCK) {
-                return store.snapshotEntries();
+                return store.executeAtomically(store::snapshotEntries);
             }
         });
     }
@@ -388,6 +684,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
 
     private static List<List<String>> aofSnapshotCommands(List<ShardedStore.EntrySnapshot> entries) {
         List<List<String>> commands = new ArrayList<>();
+        commands.add(List.of("FLUSHALL"));
         for (ShardedStore.EntrySnapshot entry : entries) {
             switch (entry.value()) {
                 case com.dhruv.velocecache.store.CacheValue.StringVal string ->
@@ -432,6 +729,19 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                             command.add(zsetEntries.get(i + 1));
                             command.add(zsetEntries.get(i));
                         }
+                        commands.add(command);
+                    }
+                }
+                case com.dhruv.velocecache.store.CacheValue.StreamVal stream -> {
+                    for (EventStream.Entry event : stream.stream().entries()) {
+                        List<String> command = new ArrayList<>(event.fields().size() * 2 + 3);
+                        command.add("XADD");
+                        command.add(entry.key());
+                        command.add(event.id().toString());
+                        event.fields().forEach((field, value) -> {
+                            command.add(field);
+                            command.add(value);
+                        });
                         commands.add(command);
                     }
                 }

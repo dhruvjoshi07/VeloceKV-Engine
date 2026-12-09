@@ -2,8 +2,10 @@ package com.dhruv.velocecache.persistence;
 
 import com.dhruv.velocecache.store.CacheValue;
 import com.dhruv.velocecache.store.EvictionPolicy;
+import com.dhruv.velocecache.store.EventStream;
 import com.dhruv.velocecache.store.ShardedStore;
 import com.dhruv.velocecache.store.SkipListZSet;
+import com.dhruv.velocecache.store.StreamId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -41,6 +43,9 @@ class PersistenceTest {
             SkipListZSet zset = new SkipListZSet();
             zset.add("member", 12.5);
             source.restore("zset", new CacheValue.ZSetVal(zset), -1);
+            EventStream stream = new EventStream();
+            stream.add("1733740000000-0", Map.of("field", "value"));
+            source.restore("stream", new CacheValue.StreamVal(stream), -1);
 
             snapshotter.save(source);
             try (ShardedStore restored = new ShardedStore(2)) {
@@ -51,6 +56,9 @@ class PersistenceTest {
                 assertEquals("value", restored.hget("hash", "field"));
                 assertEquals(1, restored.sismember("set", "member"));
                 assertEquals("member", restored.zrange("zset", 0, 0, false).getFirst());
+                assertEquals("value", restored.xrange("stream",
+                        new StreamId(0, 0), new StreamId(Long.MAX_VALUE, Long.MAX_VALUE), 0)
+                        .getFirst().fields().get("field"));
             }
         }
     }

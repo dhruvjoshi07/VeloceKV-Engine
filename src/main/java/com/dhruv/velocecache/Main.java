@@ -4,6 +4,7 @@ import com.dhruv.velocecache.protocol.RespDecoder;
 import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
 import com.dhruv.velocecache.server.CommandHandler;
+import com.dhruv.velocecache.server.PubSubBroker;
 import com.dhruv.velocecache.store.EvictionPolicy;
 import com.dhruv.velocecache.store.ShardedStore;
 import io.netty.bootstrap.ServerBootstrap;
@@ -56,6 +57,7 @@ public class Main implements Callable<Integer> {
         ShardedStore store = new ShardedStore(shards, maxMemoryBytes, evictionPolicy);
         AofLogger aofLogger = new AofLogger(dataDir.resolve("appendonly.aof"));
         RdbSnapshotter snapshotter = new RdbSnapshotter(dataDir.resolve("dump.rdb"));
+        PubSubBroker pubSubBroker = new PubSubBroker();
 
         EventLoopGroup boss = useEpoll ? new EpollEventLoopGroup(1) : new NioEventLoopGroup(1);
         EventLoopGroup workers = useEpoll ? new EpollEventLoopGroup() : new NioEventLoopGroup();
@@ -76,7 +78,8 @@ public class Main implements Callable<Integer> {
                         protected void initChannel(SocketChannel channel) {
                             channel.pipeline()
                                     .addLast(new RespDecoder())
-                                    .addLast(commandWorkers, new CommandHandler(store, aofLogger, snapshotter));
+                                    .addLast(commandWorkers,
+                                            new CommandHandler(store, aofLogger, snapshotter, pubSubBroker));
                         }
                     });
 

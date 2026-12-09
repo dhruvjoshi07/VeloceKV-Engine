@@ -9,11 +9,13 @@ public sealed interface CacheValue permits
         CacheValue.ListVal,
         CacheValue.HashVal,
         CacheValue.SetVal,
-        CacheValue.ZSetVal {
+        CacheValue.ZSetVal,
+        CacheValue.StreamVal {
 
     record StringVal(String value) implements CacheValue {}
     record ListVal(Deque<String> list) implements CacheValue {}
     record HashVal(Map<String, String> map) implements CacheValue {}
     record SetVal(Set<String> set) implements CacheValue {}
     record ZSetVal(SkipListZSet zset) implements CacheValue {}
+    record StreamVal(EventStream stream) implements CacheValue {}
 }

@@ -60,7 +60,7 @@ public final class AofLogger implements AutoCloseable {
         }
     }
 
-    public void appendFromShard(List<String> command) {
+    public synchronized void appendFromShard(List<String> command) {
         checkHealthy();
         if (closed.get()) throw new IllegalStateException("AOF logger is closed");
         synchronized (enqueueLock) {

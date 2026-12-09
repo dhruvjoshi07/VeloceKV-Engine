@@ -61,6 +61,7 @@ class CommandHandlerStageTwoTest {
             send(channel, "HSET", "hash", "field", "value");
             send(channel, "SADD", "set", "member");
             send(channel, "ZADD", "zset", "2.5", "member");
+            send(channel, "XADD", "stream", "1733740000000-0", "field", "value");
             channel.finishAndReleaseAll();
         }
 
@@ -78,6 +79,10 @@ class CommandHandlerStageTwoTest {
             assertEquals("value", restored.hget("hash", "field"));
             assertEquals(1, restored.sismember("set", "member"));
             assertEquals("member", restored.zrange("zset", 0, 0, false).getFirst());
+            assertEquals("value", restored.xrange("stream",
+                    new com.dhruv.velocecache.store.StreamId(0, 0),
+                    new com.dhruv.velocecache.store.StreamId(Long.MAX_VALUE, Long.MAX_VALUE), 0)
+                    .getFirst().fields().get("field"));
             assertTrue(restored.getExpireAt("string") > System.currentTimeMillis());
             channel.finishAndReleaseAll();
         }
@@ -115,6 +120,43 @@ class CommandHandlerStageTwoTest {
             assertEquals("-OOM command not allowed when used memory > 'maxmemory'\r\n",
                     send(channel, "SET", "second", "b"));
             channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void aofRewriteReconstructsStreamEntries() throws Exception {
+        Path aofPath = directory.resolve("stream-rewrite.aof");
+        try (ShardedStore store = new ShardedStore(1);
+             AofLogger logger = new AofLogger(aofPath)) {
+            EmbeddedChannel channel = new EmbeddedChannel(new CommandHandler(store, logger, null));
+            send(channel, "XADD", "stream", "1733740000000-0", "field", "value");
+            assertEquals("+Background append only file rewriting started\r\n", send(channel, "BGREWRITEAOF"));
+            channel.finishAndReleaseAll();
+        }
+
+        try (AofLogger logger = new AofLogger(aofPath)) {
+            List<List<String>> commands = new java.util.ArrayList<>();
+            logger.replay(commands::add);
+            assertEquals(List.of(
+                    List.of("FLUSHALL"),
+                    List.of("XADD", "stream", "1733740000000-0", "field", "value")), commands);
+        }
+    }
+
+    @Test
+    void emptyAofRewriteKeepsAnExplicitRecoveryBaseline() throws Exception {
+        Path aofPath = directory.resolve("empty-rewrite.aof");
+        try (ShardedStore store = new ShardedStore(1);
+             AofLogger logger = new AofLogger(aofPath)) {
+            EmbeddedChannel channel = new EmbeddedChannel(new CommandHandler(store, logger, null));
+            assertEquals("+Background append only file rewriting started\r\n", send(channel, "BGREWRITEAOF"));
+            channel.finishAndReleaseAll();
+        }
+
+        try (AofLogger logger = new AofLogger(aofPath)) {
+            List<List<String>> commands = new java.util.ArrayList<>();
+            logger.replay(commands::add);
+            assertEquals(List.of(List.of("FLUSHALL")), commands);
         }
     }
 

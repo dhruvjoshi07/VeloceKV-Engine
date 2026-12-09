@@ -1,6 +1,7 @@
 package com.dhruv.velocecache.persistence;
 
 import com.dhruv.velocecache.store.CacheValue;
+import com.dhruv.velocecache.store.EventStream;
 import com.dhruv.velocecache.store.ShardedStore;
 import com.dhruv.velocecache.store.SkipListZSet;
 
@@ -173,6 +174,19 @@ public final class RdbSnapshotter implements AutoCloseable {
                     writeText(output, entries.get(i + 1));
                 }
             }
+            case CacheValue.StreamVal stream -> {
+                output.writeByte(6);
+                List<EventStream.Entry> entries = stream.stream().entries();
+                output.writeInt(entries.size());
+                for (EventStream.Entry event : entries) {
+                    writeText(output, event.id().toString());
+                    output.writeInt(event.fields().size());
+                    for (var field : event.fields().entrySet()) {
+                        writeText(output, field.getKey());
+                        writeText(output, field.getValue());
+                    }
+                }
+            }
         }
     }
 
@@ -214,6 +228,18 @@ public final class RdbSnapshotter implements AutoCloseable {
                     zset.add(member, score);
                 }
                 yield new CacheValue.ZSetVal(zset);
+            }
+            case 6 -> {
+                int count = readCount(input);
+                EventStream stream = new EventStream();
+                for (int i = 0; i < count; i++) {
+                    String id = readText(input);
+                    int fieldCount = readCount(input);
+                    Map<String, String> fields = new java.util.LinkedHashMap<>();
+                    for (int j = 0; j < fieldCount; j++) fields.put(readText(input), readText(input));
+                    stream.add(id, fields);
+                }
+                yield new CacheValue.StreamVal(stream);
             }
             default -> throw new IOException("Unknown RDB value type: " + type);
         };

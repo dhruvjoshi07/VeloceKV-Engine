@@ -13,6 +13,9 @@ A Redis-compatible, sharded in-memory key-value server written in Java 21.
 - Hashes: `HSET`, `HGET`, `HDEL`, `HGETALL`
 - Sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`
 - Sorted sets: `ZADD`, `ZRANGE`, `ZSCORE`, `ZRANK`, `ZREM`
+- Optimistic transactions: `WATCH`, `MULTI`, `EXEC`, `DISCARD`
+- Pub/Sub: `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH`
+- Event streams: `XADD`, `XLEN`, `XRANGE`, `XREAD`
 - Strict `WRONGTYPE` responses for operations against incompatible value types
 - Passive and background TTL expiry, estimated-memory limits, and LRU/LFU eviction
 - RESP append-only logging and CRC32-checked binary snapshots
@@ -49,6 +52,8 @@ recovery when it contains commands, otherwise the RDB snapshot is loaded.
 Persistence commands include `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`.
 Expiration commands include `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, and `PERSIST`;
 `SET` supports `EX`, `PX`, `NX`, and `XX`.
+Transactions use optimistic `WATCH` checks, Pub/Sub supports channel subscriptions,
+and streams support explicit or generated IDs with range and replay reads.
 
 ## Test
 
