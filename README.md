@@ -14,6 +14,8 @@ A Redis-compatible, sharded in-memory key-value server written in Java 21.
 - Sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`
 - Sorted sets: `ZADD`, `ZRANGE`, `ZSCORE`, `ZRANK`, `ZREM`
 - Strict `WRONGTYPE` responses for operations against incompatible value types
+- Passive and background TTL expiry, estimated-memory limits, and LRU/LFU eviction
+- RESP append-only logging and CRC32-checked binary snapshots
 
 ## Requirements
 
@@ -30,8 +32,19 @@ mvn clean package
 ## Run
 
 ```bash
-java -jar target/veloce-cache-0.1.0-SNAPSHOT.jar --port 6379 --shards 8
+java -jar target/veloce-cache-0.1.0-SNAPSHOT.jar \
+  --port 6379 --shards 8 --maxmemory 67108864 \
+  --eviction allkeys-lru --data-dir ./data
 ```
+
+Available eviction policies are `allkeys-lru` (default), `volatile-lru`,
+`allkeys-lfu`, and `noeviction`. Set `--maxmemory 0` for no configured limit.
+The data directory stores `appendonly.aof` and `dump.rdb`; the AOF is used for
+recovery when it contains commands, otherwise the RDB snapshot is loaded.
+
+Persistence commands include `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`.
+Expiration commands include `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, and `PERSIST`;
+`SET` supports `EX`, `PX`, `NX`, and `XX`.
 
 ## Test
 

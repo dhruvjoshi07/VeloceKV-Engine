@@ -146,4 +146,14 @@ public class SkipListZSet {
     public int size() {
         return dict.size();
     }
+
+    public SkipListZSet copy() {
+        SkipListZSet copy = new SkipListZSet();
+        Node current = head.forward[0];
+        while (current != null) {
+            copy.add(current.member, current.score);
+            current = current.forward[0];
+        }
+        return copy;
+    }
 }

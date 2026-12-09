@@ -1,14 +1,19 @@
 package com.dhruv.velocecache;
 
 import com.dhruv.velocecache.protocol.RespDecoder;
+import com.dhruv.velocecache.persistence.AofLogger;
+import com.dhruv.velocecache.persistence.RdbSnapshotter;
 import com.dhruv.velocecache.server.CommandHandler;
+import com.dhruv.velocecache.store.EvictionPolicy;
 import com.dhruv.velocecache.store.ShardedStore;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollEventLoopGroup;
 import io.netty.channel.epoll.EpollServerSocketChannel;
@@ -19,6 +24,10 @@ import picocli.CommandLine;
 import picocli.CommandLine.Option;
 
 import java.util.concurrent.Callable;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 
 public class Main implements Callable<Integer> {
 
@@ -28,15 +37,30 @@ public class Main implements Callable<Integer> {
     @Option(names = {"-s", "--shards"}, description = "Number of keyspace shards (default: CPU cores)")
     private int shards = Runtime.getRuntime().availableProcessors();
 
+    @Option(names = "--maxmemory", description = "Maximum estimated keyspace memory in bytes (default: unlimited)")
+    private long maxMemoryBytes;
+
+    @Option(names = "--eviction", description = "Eviction policy: allkeys-lru, volatile-lru, allkeys-lfu, noeviction")
+    private String eviction = "allkeys-lru";
+
+    @Option(names = "--data-dir", description = "Directory for RDB and AOF data (default: ./data)")
+    private Path dataDir = Path.of("./data");
+
     @Override
     public Integer call() throws Exception {
         boolean useEpoll = Epoll.isAvailable();
-        ShardedStore store = new ShardedStore(shards);
+        EvictionPolicy evictionPolicy = EvictionPolicy.parse(eviction);
+        Files.createDirectories(dataDir);
+        ShardedStore store = new ShardedStore(shards, maxMemoryBytes, evictionPolicy);
+        AofLogger aofLogger = new AofLogger(dataDir.resolve("appendonly.aof"));
+        RdbSnapshotter snapshotter = new RdbSnapshotter(dataDir.resolve("dump.rdb"));
 
         EventLoopGroup boss = useEpoll ? new EpollEventLoopGroup(1) : new NioEventLoopGroup(1);
         EventLoopGroup workers = useEpoll ? new EpollEventLoopGroup() : new NioEventLoopGroup();
 
         try {
+            recover(store, aofLogger, snapshotter);
+            store.setEvictionListener(key -> aofLogger.append(List.of("DEL", key)));
             ServerBootstrap bootstrap = new ServerBootstrap();
             bootstrap.group(boss, workers)
                     .channel(useEpoll ? EpollServerSocketChannel.class : NioServerSocketChannel.class)
@@ -48,7 +72,7 @@ public class Main implements Callable<Integer> {
                         protected void initChannel(SocketChannel channel) {
                             channel.pipeline()
                                     .addLast(new RespDecoder())
-                                    .addLast(new CommandHandler(store));
+                                    .addLast(new CommandHandler(store, aofLogger, snapshotter));
                         }
                     });
 
@@ -59,8 +83,46 @@ public class Main implements Callable<Integer> {
         } finally {
             workers.shutdownGracefully();
             boss.shutdownGracefully();
+            try {
+                aofLogger.close();
+            } finally {
+                try {
+                    snapshotter.close();
+                } finally {
+                    store.close();
+                }
+            }
         }
         return 0;
+    }
+
+    private static void recover(ShardedStore store, AofLogger aofLogger,
+                                RdbSnapshotter snapshotter) throws IOException {
+        Path aofPath = aofLogger.getPath();
+        if (Files.exists(aofPath) && Files.size(aofPath) > 0) {
+            EmbeddedChannel replayChannel = new EmbeddedChannel(new CommandHandler(store));
+            try {
+                aofLogger.replay(command -> {
+                    replayChannel.writeInbound(command);
+                    ByteBuf response = replayChannel.readOutbound();
+                    if (response == null) throw new IllegalStateException("AOF command produced no response");
+                    try {
+                        if (response.isReadable() && response.getByte(response.readerIndex()) == '-') {
+                            throw new IllegalStateException("AOF replay failed: "
+                                    + response.toString(java.nio.charset.StandardCharsets.UTF_8));
+                        }
+                    } finally {
+                        response.release();
+                    }
+                });
+            } catch (IllegalStateException exception) {
+                throw new IOException("Unable to replay append-only file", exception);
+            } finally {
+                replayChannel.finishAndReleaseAll();
+            }
+        } else {
+            snapshotter.load(store);
+        }
     }
 
     public static void main(String[] args) {
