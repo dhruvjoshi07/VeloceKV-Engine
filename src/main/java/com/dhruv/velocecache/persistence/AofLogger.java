@@ -27,6 +27,7 @@ public final class AofLogger implements AutoCloseable {
     private final Path path;
     private final Path temporaryPath;
     private final BlockingQueue<Task> queue = new LinkedBlockingQueue<>();
+    private final Object enqueueLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Thread writer;
     private volatile IOException failure;
@@ -54,14 +55,26 @@ public final class AofLogger implements AutoCloseable {
         checkHealthy();
         if (closed.get()) throw new IllegalStateException("AOF logger is closed");
         List<List<String>> copy = commands.stream().map(List::copyOf).toList();
-        queue.add(new CommandTask(copy));
+        synchronized (enqueueLock) {
+            queue.add(new CommandTask(copy));
+        }
+    }
+
+    public void appendFromShard(List<String> command) {
+        checkHealthy();
+        if (closed.get()) throw new IllegalStateException("AOF logger is closed");
+        synchronized (enqueueLock) {
+            queue.add(new CommandTask(List.of(List.copyOf(command))));
+        }
     }
 
     public synchronized CompletableFuture<Void> rewriteAsync(Supplier<List<List<String>>> snapshot) {
         checkHealthy();
         if (closed.get()) throw new IllegalStateException("AOF logger is closed");
         CompletableFuture<Void> result = new CompletableFuture<>();
-        queue.add(new RewriteTask(snapshot, result));
+        synchronized (enqueueLock) {
+            queue.add(new RewriteTask(snapshot, result));
+        }
         return result;
     }
 
@@ -163,7 +176,9 @@ public final class AofLogger implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         if (!closed.compareAndSet(false, true)) return;
-        queue.add(new StopTask());
+        synchronized (enqueueLock) {
+            queue.add(new StopTask());
+        }
         try {
             writer.join(5000);
         } catch (InterruptedException exception) {

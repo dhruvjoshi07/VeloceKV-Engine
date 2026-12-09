@@ -1,0 +1,33 @@
+package com.dhruv.velocecache.store;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class OffHeapArenaTest {
+
+    @Test
+    void roundTripsAndReusesSlotsAcrossSizeClasses() {
+        int[] lengths = {1, 200, 1_000, 3_000, 10_000, 70_000};
+        try (OffHeapArena arena = new OffHeapArena()) {
+            for (int length : lengths) {
+                byte[] contents = new byte[length];
+                for (int i = 0; i < contents.length; i++) contents[i] = (byte) (i * 31);
+
+                OffHeapArena.Pointer pointer = arena.allocate(contents);
+                assertArrayEquals(contents, arena.read(pointer));
+                arena.release(pointer);
+                assertThrows(IllegalArgumentException.class, () -> arena.read(pointer));
+
+                OffHeapArena.Pointer reused = arena.allocate(contents);
+                assertEquals(pointer.slabClass(), reused.slabClass());
+                assertEquals(pointer.slabIndex(), reused.slabIndex());
+                assertEquals(pointer.offset(), reused.offset());
+                assertArrayEquals(contents, arena.read(reused));
+                arena.release(reused);
+            }
+        }
+    }
+}

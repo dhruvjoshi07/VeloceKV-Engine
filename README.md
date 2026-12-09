@@ -19,7 +19,7 @@ A Redis-compatible, sharded in-memory key-value server written in Java 21.
 
 ## Requirements
 
-- Java 21 or newer
+- Java 21 (the FFM API is used in preview mode)
 - Maven 3.8 or newer
 - Redis CLI tools are optional but useful for integration testing
 
@@ -29,10 +29,14 @@ A Redis-compatible, sharded in-memory key-value server written in Java 21.
 mvn clean package
 ```
 
+The Maven compiler enables Java 21 preview APIs, and Surefire enables preview
+and native access for tests.
+
 ## Run
 
 ```bash
-java -jar target/veloce-cache-0.1.0-SNAPSHOT.jar \
+java --enable-preview --enable-native-access=ALL-UNNAMED \
+  -jar target/veloce-cache-0.1.0-SNAPSHOT.jar \
   --port 6379 --shards 8 --maxmemory 67108864 \
   --eviction allkeys-lru --data-dir ./data
 ```

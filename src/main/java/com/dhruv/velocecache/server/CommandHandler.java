@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Map;
 
 public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
+    private static final Object AOF_COMMAND_LOCK = new Object();
+
     private final ShardedStore store;
     private final AofLogger aofLogger;
     private final RdbSnapshotter snapshotter;
@@ -35,7 +37,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     protected void channelRead0(ChannelHandlerContext ctx, List<String> cmd) {
         if (cmd.isEmpty()) return;
         if (aofLogger != null && isMutation(cmd.get(0).toUpperCase(java.util.Locale.ROOT))) {
-            synchronized (aofLogger) {
+            synchronized (AOF_COMMAND_LOCK) {
                 handleCommand(ctx, cmd);
             }
         } else {
@@ -118,8 +120,12 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 if (cmd.size() < 3 || (cmd.size() - 1) % 2 != 0) {
                     yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'mset'");
                 }
+                Map<String, String> valuesToSet = new LinkedHashMap<>();
                 for (int i = 1; i < cmd.size(); i += 2) {
-                    store.set(cmd.get(i), cmd.get(i + 1));
+                    valuesToSet.put(cmd.get(i), cmd.get(i + 1));
+                }
+                store.mset(valuesToSet);
+                for (int i = 1; i < cmd.size(); i += 2) {
                     if (aofLogger != null) aofLogger.append(List.of("SET", cmd.get(i), cmd.get(i + 1)));
                 }
                 yield RespEncoder.simpleString(alloc, "OK");
@@ -128,10 +134,10 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 if (cmd.size() < 2) {
                     yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'mget'");
                 }
-                List<String> values = new ArrayList<>(cmd.size() - 1);
-                for (int i = 1; i < cmd.size(); i++) {
-                    values.add(store.get(cmd.get(i)));
-                }
+                List<String> keys = cmd.subList(1, cmd.size());
+                Map<String, String> found = store.mget(keys);
+                List<String> values = new ArrayList<>(keys.size());
+                for (String key : keys) values.add(found.get(key));
                 yield RespEncoder.array(alloc, values);
             }
             case "DBSIZE" -> RespEncoder.integer(alloc, store.dbSize());
@@ -163,7 +169,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 if (aofLogger == null) {
                     snapshotter.save(store);
                 } else {
-                    synchronized (aofLogger) {
+                    synchronized (AOF_COMMAND_LOCK) {
                         snapshotter.save(store);
                     }
                 }
@@ -184,7 +190,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                     : RespEncoder.integer(alloc, snapshotter.lastSave());
             case "BGREWRITEAOF" -> {
                 if (aofLogger == null) yield RespEncoder.error(alloc, "ERR AOF is not configured");
-                synchronized (aofLogger) {
+                synchronized (AOF_COMMAND_LOCK) {
                     List<List<String>> snapshot = aofSnapshotCommands(store.snapshotEntries());
                     aofLogger.rewriteAsync(() -> snapshot).whenComplete((ignored, failure) -> {
                         if (failure != null) System.err.println("AOF rewrite failed: " + failure.getMessage());
@@ -357,7 +363,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
 
     private java.util.concurrent.CompletableFuture<Void> backgroundSaveSnapshot() {
         return snapshotter.saveAsync(() -> {
-            synchronized (aofLogger) {
+            synchronized (AOF_COMMAND_LOCK) {
                 return store.snapshotEntries();
             }
         });

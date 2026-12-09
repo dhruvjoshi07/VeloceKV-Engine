@@ -2,53 +2,71 @@ package com.dhruv.velocecache.store;
 
 import com.dhruv.velocecache.store.CacheValue.*;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public class ShardedStore implements AutoCloseable {
     public record EntrySnapshot(String key, CacheValue value, long expiresAt) {}
 
-    private final ConcurrentHashMap<String, CacheEntry>[] shards;
+    private static final class Shard {
+        final ShardExecutor executor;
+        final OffHeapArena arena = new OffHeapArena();
+        final Map<String, OffHeapEntry> entries = new HashMap<>();
+
+        Shard(int id) {
+            executor = new ShardExecutor(id);
+        }
+    }
+
+    private final Shard[] shards;
     private final int mask;
     private final AtomicLong totalCommands = new AtomicLong();
     private final AtomicLong usedMemoryBytes = new AtomicLong();
+    private final Object memoryLock = new Object();
     private final long maxMemoryBytes;
     private final EvictionPolicy evictionPolicy;
     private final ScheduledExecutorService expiryExecutor;
+    private final AtomicBoolean closed = new AtomicBoolean();
     private volatile Consumer<String> evictionListener = ignored -> {};
 
     public ShardedStore(int requestedShards) {
         this(requestedShards, 0, EvictionPolicy.ALLKEYS_LRU);
     }
 
-    @SuppressWarnings("unchecked")
     public ShardedStore(int requestedShards, long maxMemoryBytes, EvictionPolicy evictionPolicy) {
         if (requestedShards <= 0) throw new IllegalArgumentException("requestedShards must be greater than zero");
         if (maxMemoryBytes < 0) throw new IllegalArgumentException("maxMemoryBytes cannot be negative");
         int numShards = 1;
         while (numShards < requestedShards) numShards <<= 1;
-        shards = new ConcurrentHashMap[numShards];
+        shards = new Shard[numShards];
         mask = numShards - 1;
         this.maxMemoryBytes = maxMemoryBytes;
-        this.evictionPolicy = evictionPolicy;
-        for (int i = 0; i < numShards; i++) shards[i] = new ConcurrentHashMap<>();
+        this.evictionPolicy = java.util.Objects.requireNonNull(evictionPolicy);
+        for (int i = 0; i < numShards; i++) shards[i] = new Shard(i);
 
         expiryExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "veloce-expiry");
@@ -58,58 +76,75 @@ public class ShardedStore implements AutoCloseable {
         expiryExecutor.scheduleWithFixedDelay(this::activeExpireSweep, 100, 100, TimeUnit.MILLISECONDS);
     }
 
-    private ConcurrentHashMap<String, CacheEntry> shardFor(String key) {
-        totalCommands.incrementAndGet();
-        return shards[crc16(key.getBytes(StandardCharsets.UTF_8)) & mask];
+    private int shardIndex(String key) {
+        return crc16(key.getBytes(StandardCharsets.UTF_8)) & mask;
     }
 
-    private CacheEntry getValidEntry(ConcurrentHashMap<String, CacheEntry> shard, String key, boolean touch) {
-        synchronized (shard) {
-            CacheEntry entry = shard.get(key);
-            if (entry == null) return null;
-            if (entry.isExpired()) {
-                removeEntry(shard, key, entry);
-                return null;
-            }
-            if (touch) entry.touch();
-            return entry;
+    private Shard shardFor(String key) {
+        totalCommands.incrementAndGet();
+        return shards[shardIndex(key)];
+    }
+
+    private OffHeapEntry getValidEntry(Shard shard, String key, boolean touch) {
+        OffHeapEntry entry = shard.entries.get(key);
+        if (entry == null) return null;
+        if (entry.isExpired()) {
+            removeEntry(shard, key, entry);
+            return null;
+        }
+        if (touch) entry.touch();
+        return entry;
+    }
+
+    private void removeEntry(Shard shard, String key, OffHeapEntry expected) {
+        if (shard.entries.remove(key, expected)) {
+            usedMemoryBytes.addAndGet(-expected.estimatedBytes());
+            shard.arena.release(expected.pointer());
         }
     }
 
-    private void removeEntry(ConcurrentHashMap<String, CacheEntry> shard, String key, CacheEntry expected) {
-        if (shard.remove(key, expected)) usedMemoryBytes.addAndGet(-expected.estimateBytes());
+    private void putValue(Shard shard, String key, CacheValue value, long expiresAt,
+                          OffHeapEntry previous, boolean preserveMetadata) {
+        byte[] encoded = encodeValue(value);
+        long estimatedBytes = estimateBytes(value);
+        synchronized (memoryLock) {
+            ensureCapacity(shard, key, estimatedBytes);
+            OffHeapArena.Pointer pointer = shard.arena.allocate(encoded);
+            OffHeapEntry replacement = preserveMetadata && previous != null
+                    ? previous.replaceValue(pointer, expiresAt, estimatedBytes)
+                    : new OffHeapEntry(pointer, expiresAt, estimatedBytes);
+            OffHeapEntry old = shard.entries.put(key, replacement);
+            usedMemoryBytes.addAndGet(estimatedBytes - (old == null ? 0 : old.estimatedBytes()));
+            if (old != null) shard.arena.release(old.pointer());
+        }
     }
 
-    private void ensureCapacity(ConcurrentHashMap<String, CacheEntry> shard, String key, long newEntryBytes) {
+    private void ensureCapacity(Shard shard, String key, long newEntryBytes) {
         if (maxMemoryBytes == 0) return;
-        CacheEntry existing = shard.get(key);
-        long existingBytes = existing == null ? 0 : existing.estimateBytes();
+        OffHeapEntry existing = shard.entries.get(key);
+        long existingBytes = existing == null ? 0 : existing.estimatedBytes();
         long required = usedMemoryBytes.get() - existingBytes + newEntryBytes;
         while (required > maxMemoryBytes) {
             if (evictionPolicy == EvictionPolicy.NOEVICTION) throw new OutOfMemoryCommandException();
             String victim = sampleVictim(shard, key);
             if (victim == null) throw new OutOfMemoryCommandException();
-            CacheEntry removed = shard.remove(victim);
+            OffHeapEntry removed = shard.entries.get(victim);
             if (removed != null) {
-                usedMemoryBytes.addAndGet(-removed.estimateBytes());
+                removeEntry(shard, victim, removed);
                 evictionListener.accept(victim);
-                if (victim.equals(key)) {
-                    existing = null;
-                    existingBytes = 0;
-                }
             }
             required = usedMemoryBytes.get() - existingBytes + newEntryBytes;
         }
     }
 
-    private String sampleVictim(ConcurrentHashMap<String, CacheEntry> shard, String protectedKey) {
+    private String sampleVictim(Shard shard, String protectedKey) {
         List<String> sampled = new ArrayList<>(8);
         int seen = 0;
-        for (String key : shard.keySet()) {
+        for (String key : new ArrayList<>(shard.entries.keySet())) {
             if (key.equals(protectedKey)) continue;
-            CacheEntry entry = getValidEntry(shard, key, false);
+            OffHeapEntry entry = getValidEntry(shard, key, false);
             if (entry == null) continue;
-            if (evictionPolicy == EvictionPolicy.VOLATILE_LRU && entry.getExpiresAt() == -1L) continue;
+            if (evictionPolicy == EvictionPolicy.VOLATILE_LRU && entry.expiresAt() == -1L) continue;
             seen++;
             if (sampled.size() < 8) sampled.add(key);
             else {
@@ -122,11 +157,11 @@ public class ShardedStore implements AutoCloseable {
         long coldestIdle = Long.MIN_VALUE;
         int lowestFrequency = Integer.MAX_VALUE;
         for (String key : sampled) {
-            CacheEntry entry = getValidEntry(shard, key, false);
+            OffHeapEntry entry = getValidEntry(shard, key, false);
             if (entry == null) continue;
             if (evictionPolicy == EvictionPolicy.ALLKEYS_LFU) {
-                if (entry.getLfuFreq() < lowestFrequency) {
-                    lowestFrequency = entry.getLfuFreq();
+                if (entry.lfuFrequency() < lowestFrequency) {
+                    lowestFrequency = entry.lfuFrequency();
                     victim = key;
                 }
             } else if (entry.idleSeconds() > coldestIdle) {
@@ -137,33 +172,58 @@ public class ShardedStore implements AutoCloseable {
         return victim;
     }
 
-    private static CacheValue copyValue(CacheValue value) {
-        return switch (value) {
-            case StringVal string -> new StringVal(string.value());
-            case ListVal list -> new ListVal(new ArrayDeque<>(list.list()));
-            case HashVal hash -> new HashVal(new HashMap<>(hash.map()));
-            case SetVal set -> new SetVal(new HashSet<>(set.set()));
-            case ZSetVal zset -> new ZSetVal(zset.zset().copy());
-        };
+    private CacheValue readValue(Shard shard, OffHeapEntry entry) {
+        return decodeValue(shard.arena.read(entry.pointer()));
+    }
+
+    private static long estimateBytes(CacheValue value) {
+        long base = 64L;
+        if (value instanceof StringVal string) return base + string.value().length() * 2L;
+        if (value instanceof ListVal list) {
+            return base + list.list().stream().mapToLong(item -> item.length() * 2L + 16L).sum();
+        }
+        if (value instanceof HashVal hash) {
+            return base + hash.map().entrySet().stream()
+                    .mapToLong(entry -> (entry.getKey().length() + entry.getValue().length()) * 2L + 32L).sum();
+        }
+        if (value instanceof SetVal set) {
+            return base + set.set().stream().mapToLong(item -> item.length() * 2L + 16L).sum();
+        }
+        if (value instanceof ZSetVal zset) return base + zset.zset().size() * 96L;
+        throw new IllegalArgumentException("Unsupported cache value type: " + value.getClass());
     }
 
     private <T extends CacheValue> void mutate(
             String key, Class<T> type, Supplier<T> emptyValue, Consumer<T> mutation) {
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry current = getValidEntry(shard, key, true);
-            if (current != null && !type.isInstance(current.getValue())) throw new WrongTypeException();
-            T value = current == null ? emptyValue.get() : type.cast(copyValue(current.getValue()));
+        Shard shard = shardFor(key);
+        shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
+            CacheValue existing = current == null ? null : readValue(shard, current);
+            if (existing != null && !type.isInstance(existing)) throw new WrongTypeException();
+            T value = existing == null ? emptyValue.get() : type.cast(existing);
             mutation.accept(value);
-            long expiresAt = current == null ? -1L : current.getExpiresAt();
-            CacheEntry replacement = current == null
-                    ? new CacheEntry(value, expiresAt)
-                    : current.copyWithValue(value);
-            ensureCapacity(shard, key, replacement.estimateBytes());
-            CacheEntry previous = shard.put(key, replacement);
-            long previousBytes = previous == null ? 0 : previous.estimateBytes();
-            usedMemoryBytes.addAndGet(replacement.estimateBytes() - previousBytes);
-        }
+            putValue(shard, key, value, current == null ? -1L : current.expiresAt(), current, true);
+            return null;
+        });
+    }
+
+    private <T extends CacheValue> void mutateExisting(
+            String key, Class<T> type, Consumer<T> mutation, Predicate<T> empty) {
+        Shard shard = shardFor(key);
+        shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
+            if (current == null) return null;
+            CacheValue existing = readValue(shard, current);
+            if (!type.isInstance(existing)) throw new WrongTypeException();
+            T updated = type.cast(existing);
+            mutation.accept(updated);
+            if (empty.test(updated)) {
+                removeEntry(shard, key, current);
+            } else {
+                putValue(shard, key, updated, current.expiresAt(), current, true);
+            }
+            return null;
+        });
     }
 
     public void set(String key, String value) {
@@ -171,274 +231,370 @@ public class ShardedStore implements AutoCloseable {
     }
 
     public boolean set(String key, String value, long expiresAt, boolean nx, boolean xx) {
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry existing = getValidEntry(shard, key, false);
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry existing = getValidEntry(shard, key, false);
             if (nx && existing != null || xx && existing == null) return false;
-            CacheEntry replacement = new CacheEntry(new StringVal(value), expiresAt);
-            ensureCapacity(shard, key, replacement.estimateBytes());
-            CacheEntry previous = shard.put(key, replacement);
-            usedMemoryBytes.addAndGet(replacement.estimateBytes() - (previous == null ? 0 : previous.estimateBytes()));
+            putValue(shard, key, new StringVal(value), expiresAt, existing, false);
             return true;
-        }
+        });
     }
 
     public String get(String key) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return null;
-        if (entry.getValue() instanceof StringVal string) return string.value();
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return null;
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof StringVal string) return string.value();
+            throw new WrongTypeException();
+        });
     }
 
     public int del(String... keys) {
-        int count = 0;
+        Map<Integer, List<String>> grouped = new LinkedHashMap<>();
         for (String key : keys) {
-            ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-            synchronized (shard) {
-                CacheEntry entry = getValidEntry(shard, key, false);
+            totalCommands.incrementAndGet();
+            grouped.computeIfAbsent(shardIndex(key), ignored -> new ArrayList<>()).add(key);
+        }
+        return runGrouped(grouped, (shard, shardKeys) -> {
+            int count = 0;
+            for (String key : shardKeys) {
+                OffHeapEntry entry = getValidEntry(shard, key, false);
                 if (entry != null) {
                     removeEntry(shard, key, entry);
                     count++;
                 }
             }
-        }
-        return count;
+            return count;
+        });
     }
 
     public int exists(String... keys) {
-        int count = 0;
-        for (String key : keys) if (getValidEntry(shardFor(key), key, true) != null) count++;
-        return count;
+        Map<Integer, List<String>> grouped = new LinkedHashMap<>();
+        for (String key : keys) {
+            totalCommands.incrementAndGet();
+            grouped.computeIfAbsent(shardIndex(key), ignored -> new ArrayList<>()).add(key);
+        }
+        return runGrouped(grouped, (shard, shardKeys) -> {
+            int count = 0;
+            for (String key : shardKeys) if (getValidEntry(shard, key, true) != null) count++;
+            return count;
+        });
+    }
+
+    private int runGrouped(Map<Integer, List<String>> grouped, GroupOperation operation) {
+        List<CompletableFuture<Integer>> futures = new ArrayList<>();
+        grouped.forEach((index, keys) -> {
+            Shard shard = shards[index];
+            futures.add(shard.executor.submit(() -> operation.apply(shard, keys)));
+        });
+        int total = 0;
+        for (CompletableFuture<Integer> future : futures) total += await(future);
+        return total;
+    }
+
+    @FunctionalInterface
+    private interface GroupOperation {
+        int apply(Shard shard, List<String> keys);
+    }
+
+    public Map<String, String> mget(List<String> keys) {
+        Map<Integer, List<String>> grouped = new LinkedHashMap<>();
+        for (String key : keys) {
+            totalCommands.incrementAndGet();
+            grouped.computeIfAbsent(shardIndex(key), ignored -> new ArrayList<>()).add(key);
+        }
+        List<CompletableFuture<Map<String, String>>> futures = new ArrayList<>();
+        grouped.forEach((index, shardKeys) -> {
+            Shard shard = shards[index];
+            futures.add(shard.executor.submit(() -> {
+                Map<String, String> values = new HashMap<>();
+                for (String key : shardKeys) {
+                    OffHeapEntry entry = getValidEntry(shard, key, true);
+                    if (entry == null) {
+                        values.put(key, null);
+                        continue;
+                    }
+                    CacheValue value = readValue(shard, entry);
+                    if (!(value instanceof StringVal string)) throw new WrongTypeException();
+                    values.put(key, string.value());
+                }
+                return values;
+            }));
+        });
+        Map<String, String> result = new HashMap<>();
+        for (CompletableFuture<Map<String, String>> future : futures) result.putAll(await(future));
+        return result;
+    }
+
+    public void mset(Map<String, String> values) {
+        Map<Integer, Map<String, String>> grouped = new LinkedHashMap<>();
+        values.forEach((key, value) -> {
+            totalCommands.incrementAndGet();
+            grouped.computeIfAbsent(shardIndex(key), ignored -> new LinkedHashMap<>()).put(key, value);
+        });
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        grouped.forEach((index, shardValues) -> {
+            Shard shard = shards[index];
+            futures.add(shard.executor.submit(() -> {
+                shardValues.forEach((key, value) -> putValue(shard, key, new StringVal(value), -1L, null, false));
+                return null;
+            }));
+        });
+        for (CompletableFuture<Void> future : futures) await(future);
     }
 
     public long incrBy(String key, long delta) {
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry current = getValidEntry(shard, key, true);
-            if (current != null && !(current.getValue() instanceof StringVal)) throw new WrongTypeException();
-            long oldValue = current == null ? 0 : Long.parseLong(((StringVal) current.getValue()).value());
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
+            CacheValue existing = current == null ? null : readValue(shard, current);
+            if (existing != null && !(existing instanceof StringVal)) throw new WrongTypeException();
+            long oldValue = existing == null ? 0 : Long.parseLong(((StringVal) existing).value());
             long nextValue = Math.addExact(oldValue, delta);
-            CacheEntry replacement = current == null
-                    ? new CacheEntry(new StringVal(Long.toString(nextValue)), -1L)
-                    : current.copyWithValue(new StringVal(Long.toString(nextValue)));
-            ensureCapacity(shard, key, replacement.estimateBytes());
-            CacheEntry previous = shard.put(key, replacement);
-            usedMemoryBytes.addAndGet(replacement.estimateBytes() - (previous == null ? 0 : previous.estimateBytes()));
+            putValue(shard, key, new StringVal(Long.toString(nextValue)),
+                    current == null ? -1L : current.expiresAt(), current, true);
             return nextValue;
-        }
+        });
     }
 
     public int push(String key, boolean left, List<String> values) {
-        AtomicInteger size = new AtomicInteger();
+        final int[] size = new int[1];
         mutate(key, ListVal.class, () -> new ListVal(new ArrayDeque<>()), list -> {
             for (String item : values) {
                 if (left) list.list().addFirst(item);
                 else list.list().addLast(item);
             }
-            size.set(list.list().size());
+            size[0] = list.list().size();
         });
-        return size.get();
+        return size[0];
     }
 
     public String pop(String key, boolean left) {
-        AtomicReference<String> result = new AtomicReference<>();
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry current = getValidEntry(shard, key, true);
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
             if (current == null) return null;
-            if (!(current.getValue() instanceof ListVal listValue)) throw new WrongTypeException();
-            ListVal updated = new ListVal(new ArrayDeque<>(listValue.list()));
-            result.set(left ? updated.list().pollFirst() : updated.list().pollLast());
-            if (updated.list().isEmpty()) removeEntry(shard, key, current);
-            else {
-                CacheEntry replacement = current.copyWithValue(updated);
-                shard.put(key, replacement);
-                usedMemoryBytes.addAndGet(replacement.estimateBytes() - current.estimateBytes());
-            }
-        }
-        return result.get();
+            CacheValue value = readValue(shard, current);
+            if (!(value instanceof ListVal listValue)) throw new WrongTypeException();
+            Deque<String> list = new ArrayDeque<>(listValue.list());
+            String result = left ? list.pollFirst() : list.pollLast();
+            if (list.isEmpty()) removeEntry(shard, key, current);
+            else putValue(shard, key, new ListVal(list), current.expiresAt(), current, true);
+            return result;
+        });
     }
 
     public List<String> lrange(String key, int start, int stop) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return List.of();
-        if (!(entry.getValue() instanceof ListVal list)) throw new WrongTypeException();
-        List<String> items = new ArrayList<>(list.list());
-        int size = items.size();
-        if (start < 0) start = Math.max(0, size + start);
-        if (stop < 0) stop = size + stop;
-        if (start > stop || start >= size) return List.of();
-        return new ArrayList<>(items.subList(start, Math.min(stop, size - 1) + 1));
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return List.of();
+            CacheValue value = readValue(shard, entry);
+            if (!(value instanceof ListVal list)) throw new WrongTypeException();
+            List<String> items = new ArrayList<>(list.list());
+            int size = items.size();
+            int normalizedStart = start < 0 ? Math.max(0, size + start) : start;
+            int normalizedStop = stop < 0 ? size + stop : stop;
+            if (normalizedStart > normalizedStop || normalizedStart >= size) return List.of();
+            return new ArrayList<>(items.subList(normalizedStart, Math.min(normalizedStop, size - 1) + 1));
+        });
     }
 
     public int llen(String key) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return 0;
-        if (entry.getValue() instanceof ListVal list) return list.list().size();
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return 0;
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof ListVal list) return list.list().size();
+            throw new WrongTypeException();
+        });
     }
 
     public int hset(String key, Map<String, String> fields) {
-        AtomicInteger added = new AtomicInteger();
+        int[] added = new int[1];
         mutate(key, HashVal.class, () -> new HashVal(new HashMap<>()), hash -> {
-            for (var entry : fields.entrySet()) if (hash.map().put(entry.getKey(), entry.getValue()) == null) added.incrementAndGet();
+            for (var entry : fields.entrySet()) {
+                if (hash.map().put(entry.getKey(), entry.getValue()) == null) added[0]++;
+            }
         });
-        return added.get();
+        return added[0];
     }
 
     public String hget(String key, String field) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return null;
-        if (entry.getValue() instanceof HashVal hash) return hash.map().get(field);
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return null;
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof HashVal hash) return hash.map().get(field);
+            throw new WrongTypeException();
+        });
     }
 
     public int hdel(String key, List<String> fields) {
-        AtomicInteger removed = new AtomicInteger();
+        int[] removed = new int[1];
         mutateExisting(key, HashVal.class, hash -> {
-            for (String field : fields) if (hash.map().remove(field) != null) removed.incrementAndGet();
-        });
-        return removed.get();
+            for (String field : fields) if (hash.map().remove(field) != null) removed[0]++;
+        }, hash -> hash.map().isEmpty());
+        return removed[0];
     }
 
     public List<String> hgetall(String key) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return List.of();
-        if (!(entry.getValue() instanceof HashVal hash)) throw new WrongTypeException();
-        List<String> flat = new ArrayList<>(hash.map().size() * 2);
-        hash.map().forEach((field, value) -> { flat.add(field); flat.add(value); });
-        return flat;
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return List.of();
+            CacheValue value = readValue(shard, entry);
+            if (!(value instanceof HashVal hash)) throw new WrongTypeException();
+            List<String> flat = new ArrayList<>(hash.map().size() * 2);
+            hash.map().forEach((field, fieldValue) -> { flat.add(field); flat.add(fieldValue); });
+            return flat;
+        });
     }
 
     public int sadd(String key, List<String> members) {
-        AtomicInteger added = new AtomicInteger();
+        int[] added = new int[1];
         mutate(key, SetVal.class, () -> new SetVal(new HashSet<>()), set -> {
-            for (String member : members) if (set.set().add(member)) added.incrementAndGet();
+            for (String member : members) if (set.set().add(member)) added[0]++;
         });
-        return added.get();
+        return added[0];
     }
 
     public int srem(String key, List<String> members) {
-        AtomicInteger removed = new AtomicInteger();
+        int[] removed = new int[1];
         mutateExisting(key, SetVal.class, set -> {
-            for (String member : members) if (set.set().remove(member)) removed.incrementAndGet();
-        });
-        return removed.get();
+            for (String member : members) if (set.set().remove(member)) removed[0]++;
+        }, set -> set.set().isEmpty());
+        return removed[0];
     }
 
     public List<String> smembers(String key) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return List.of();
-        if (entry.getValue() instanceof SetVal set) return new ArrayList<>(set.set());
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return List.of();
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof SetVal set) return new ArrayList<>(set.set());
+            throw new WrongTypeException();
+        });
     }
 
     public int sismember(String key, String member) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return 0;
-        if (entry.getValue() instanceof SetVal set) return set.set().contains(member) ? 1 : 0;
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return 0;
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof SetVal set) return set.set().contains(member) ? 1 : 0;
+            throw new WrongTypeException();
+        });
     }
 
     public int zadd(String key, Map<String, Double> entries) {
-        AtomicInteger added = new AtomicInteger();
-        mutate(key, ZSetVal.class, () -> new ZSetVal(new SkipListZSet()), zset -> {
-            entries.forEach((member, score) -> added.addAndGet(zset.zset().add(member, score)));
-        });
-        return added.get();
+        int[] added = new int[1];
+        mutate(key, ZSetVal.class, () -> new ZSetVal(new SkipListZSet()), zset ->
+                entries.forEach((member, score) -> added[0] += zset.zset().add(member, score)));
+        return added[0];
     }
 
     public List<String> zrange(String key, int start, int stop, boolean withScores) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return List.of();
-        if (entry.getValue() instanceof ZSetVal zset) return zset.zset().range(start, stop, withScores);
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return List.of();
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof ZSetVal zset) return zset.zset().range(start, stop, withScores);
+            throw new WrongTypeException();
+        });
     }
 
     public String zscore(String key, String member) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return null;
-        if (!(entry.getValue() instanceof ZSetVal zset)) throw new WrongTypeException();
-        Double score = zset.zset().score(member);
-        if (score == null) return null;
-        return score == Math.floor(score) && !Double.isInfinite(score)
-                ? Long.toString((long) score.doubleValue()) : Double.toString(score);
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return null;
+            CacheValue value = readValue(shard, entry);
+            if (!(value instanceof ZSetVal zset)) throw new WrongTypeException();
+            Double score = zset.zset().score(member);
+            if (score == null) return null;
+            return score == Math.floor(score) && !Double.isInfinite(score)
+                    ? Long.toString((long) score.doubleValue()) : Double.toString(score);
+        });
     }
 
     public Long zrank(String key, String member) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return null;
-        if (entry.getValue() instanceof ZSetVal zset) return zset.zset().rank(member);
-        throw new WrongTypeException();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return null;
+            CacheValue value = readValue(shard, entry);
+            if (value instanceof ZSetVal zset) return zset.zset().rank(member);
+            throw new WrongTypeException();
+        });
     }
 
     public int zrem(String key, List<String> members) {
-        AtomicInteger removed = new AtomicInteger();
-        mutateExisting(key, ZSetVal.class, zset -> members.forEach(member -> removed.addAndGet(zset.zset().remove(member))));
-        return removed.get();
-    }
-
-    private <T extends CacheValue> void mutateExisting(String key, Class<T> type, Consumer<T> mutation) {
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry current = getValidEntry(shard, key, true);
-            if (current == null) return;
-            if (!type.isInstance(current.getValue())) throw new WrongTypeException();
-            T updated = type.cast(copyValue(current.getValue()));
-            mutation.accept(updated);
-            boolean empty = updated instanceof HashVal hash && hash.map().isEmpty()
-                    || updated instanceof SetVal set && set.set().isEmpty()
-                    || updated instanceof ZSetVal zset && zset.zset().size() == 0;
-            if (empty) {
-                removeEntry(shard, key, current);
-                return;
-            }
-            CacheEntry replacement = current.copyWithValue(updated);
-            ensureCapacity(shard, key, replacement.estimateBytes());
-            shard.put(key, replacement);
-            usedMemoryBytes.addAndGet(replacement.estimateBytes() - current.estimateBytes());
-        }
+        int[] removed = new int[1];
+        mutateExisting(key, ZSetVal.class,
+                zset -> members.forEach(member -> removed[0] += zset.zset().remove(member)),
+                zset -> zset.zset().size() == 0);
+        return removed[0];
     }
 
     public int expireAt(String key, long expiresAt) {
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry entry = getValidEntry(shard, key, false);
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, false);
             if (entry == null) return 0;
             if (expiresAt <= System.currentTimeMillis()) removeEntry(shard, key, entry);
             else entry.setExpiresAt(expiresAt);
             return 1;
-        }
+        });
     }
 
     public int persist(String key) {
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry entry = getValidEntry(shard, key, false);
-            if (entry == null || entry.getExpiresAt() == -1L) return 0;
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, false);
+            if (entry == null || entry.expiresAt() == -1L) return 0;
             entry.setExpiresAt(-1L);
             return 1;
-        }
+        });
     }
 
     public long ttl(String key, boolean milliseconds) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, true);
-        if (entry == null) return -2;
-        if (entry.getExpiresAt() == -1L) return -1;
-        long remaining = Math.max(0, entry.getExpiresAt() - System.currentTimeMillis());
-        return milliseconds ? remaining : remaining / 1000;
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, true);
+            if (entry == null) return -2L;
+            if (entry.expiresAt() == -1L) return -1L;
+            long remaining = Math.max(0, entry.expiresAt() - System.currentTimeMillis());
+            return milliseconds ? remaining : remaining / 1000;
+        });
     }
 
     public long getExpireAt(String key) {
-        CacheEntry entry = getValidEntry(shardFor(key), key, false);
-        return entry == null ? -2L : entry.getExpiresAt();
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry entry = getValidEntry(shard, key, false);
+            return entry == null ? -2L : entry.expiresAt();
+        });
     }
 
     public long dbSize() {
+        List<CompletableFuture<Long>> futures = new ArrayList<>();
+        for (Shard shard : shards) futures.add(shard.executor.submit(() -> {
+            long count = 0;
+            for (String key : new ArrayList<>(shard.entries.keySet())) {
+                if (getValidEntry(shard, key, false) != null) count++;
+            }
+            return count;
+        }));
         long size = 0;
-        for (ConcurrentHashMap<String, CacheEntry> shard : shards) {
-            for (String key : shard.keySet()) if (getValidEntry(shard, key, false) != null) size++;
-        }
+        for (CompletableFuture<Long> future : futures) size += await(future);
         return size;
     }
 
@@ -452,69 +608,203 @@ public class ShardedStore implements AutoCloseable {
     public long getTotalCommands() { return totalCommands.get(); }
 
     public List<EntrySnapshot> snapshotEntries() {
-        List<EntrySnapshot> snapshots = new ArrayList<>();
-        for (ConcurrentHashMap<String, CacheEntry> shard : shards) {
-            for (String key : shard.keySet()) {
-                synchronized (shard) {
-                    CacheEntry entry = getValidEntry(shard, key, false);
-                    if (entry != null) snapshots.add(new EntrySnapshot(key, copyValue(entry.getValue()), entry.getExpiresAt()));
-                }
+        List<CompletableFuture<List<EntrySnapshot>>> futures = new ArrayList<>();
+        for (Shard shard : shards) futures.add(shard.executor.submit(() -> {
+            List<EntrySnapshot> snapshots = new ArrayList<>();
+            for (String key : new ArrayList<>(shard.entries.keySet())) {
+                OffHeapEntry entry = getValidEntry(shard, key, false);
+                if (entry != null) snapshots.add(new EntrySnapshot(key, readValue(shard, entry), entry.expiresAt()));
             }
-        }
-        return snapshots;
+            return snapshots;
+        }));
+        List<EntrySnapshot> all = new ArrayList<>();
+        for (CompletableFuture<List<EntrySnapshot>> future : futures) all.addAll(await(future));
+        return all;
     }
 
     public void restore(String key, CacheValue value, long expiresAt) {
         if (expiresAt != -1L && expiresAt <= System.currentTimeMillis()) return;
-        ConcurrentHashMap<String, CacheEntry> shard = shardFor(key);
-        synchronized (shard) {
-            CacheEntry entry = new CacheEntry(copyValue(value), expiresAt);
-            ensureCapacity(shard, key, entry.estimateBytes());
-            CacheEntry previous = shard.put(key, entry);
-            usedMemoryBytes.addAndGet(entry.estimateBytes() - (previous == null ? 0 : previous.estimateBytes()));
-        }
+        Shard shard = shardFor(key);
+        shard.executor.call(() -> {
+            OffHeapEntry previous = getValidEntry(shard, key, false);
+            putValue(shard, key, value, expiresAt, previous, false);
+            return null;
+        });
     }
 
     public void flushAll() {
-        for (ConcurrentHashMap<String, CacheEntry> shard : shards) {
-            synchronized (shard) {
-                shard.clear();
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        for (Shard shard : shards) futures.add(shard.executor.submit(() -> {
+            for (Map.Entry<String, OffHeapEntry> entry : new ArrayList<>(shard.entries.entrySet())) {
+                removeEntry(shard, entry.getKey(), entry.getValue());
             }
-        }
-        usedMemoryBytes.set(0);
+            return null;
+        }));
+        for (CompletableFuture<Void> future : futures) await(future);
     }
 
     private void activeExpireSweep() {
-        try {
-            for (ConcurrentHashMap<String, CacheEntry> shard : shards) {
-                boolean repeat;
-                do {
-                    int sampled = 0;
-                    int expired = 0;
-                    List<String> keys = new ArrayList<>(shard.keySet());
-                    for (int i = 0; i < Math.min(20, keys.size()); i++) {
-                        String key = keys.get(ThreadLocalRandom.current().nextInt(keys.size()));
-                        synchronized (shard) {
-                            CacheEntry entry = shard.get(key);
-                            if (entry == null) continue;
-                            sampled++;
-                            if (entry.isExpired()) {
-                                removeEntry(shard, key, entry);
-                                expired++;
-                            }
-                        }
+        if (closed.get()) return;
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        for (Shard shard : shards) futures.add(shard.executor.submit(() -> {
+            boolean repeat;
+            do {
+                List<String> keys = new ArrayList<>(shard.entries.keySet());
+                if (keys.isEmpty()) return null;
+                int sampled = 0;
+                int expired = 0;
+                int count = Math.min(20, keys.size());
+                for (int i = 0; i < count; i++) {
+                    int selected = i + ThreadLocalRandom.current().nextInt(keys.size() - i);
+                    String sampledKey = keys.get(selected);
+                    keys.set(selected, keys.get(i));
+                    keys.set(i, sampledKey);
+                    String key = sampledKey;
+                    OffHeapEntry entry = shard.entries.get(key);
+                    if (entry == null) continue;
+                    sampled++;
+                    if (entry.isExpired()) {
+                        removeEntry(shard, key, entry);
+                        expired++;
                     }
-                    repeat = sampled > 0 && expired * 4 > sampled;
-                } while (repeat && !shard.isEmpty());
+                }
+                repeat = sampled > 0 && expired * 4 > sampled;
+            } while (repeat && !shard.entries.isEmpty());
+            return null;
+        }));
+        for (CompletableFuture<Void> future : futures) {
+            try {
+                await(future);
+            } catch (RuntimeException failure) {
+                if (!closed.get()) System.err.println("Active expiry sweep failed: " + failure.getMessage());
             }
-        } catch (RuntimeException exception) {
-            System.err.println("Active expiry sweep failed: " + exception.getMessage());
+        }
+    }
+
+    private static <T> T await(CompletableFuture<T> future) {
+        try {
+            return future.join();
+        } catch (CompletionException exception) {
+            Throwable cause = exception.getCause();
+            if (cause instanceof RuntimeException runtimeException) throw runtimeException;
+            if (cause instanceof Error error) throw error;
+            throw exception;
         }
     }
 
     @Override
     public void close() {
+        if (!closed.compareAndSet(false, true)) return;
         expiryExecutor.shutdownNow();
+        try {
+            expiryExecutor.awaitTermination(10, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
+        for (Shard shard : shards) {
+            shard.executor.call(() -> {
+                shard.arena.close();
+                return null;
+            });
+            shard.executor.close();
+        }
+    }
+
+    private static byte[] encodeValue(CacheValue value) {
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream output = new DataOutputStream(bytes);
+            if (value instanceof StringVal string) {
+                output.writeByte(1);
+                writeString(output, string.value());
+            } else if (value instanceof ListVal list) {
+                output.writeByte(2);
+                output.writeInt(list.list().size());
+                for (String item : list.list()) writeString(output, item);
+            } else if (value instanceof HashVal hash) {
+                output.writeByte(3);
+                output.writeInt(hash.map().size());
+                for (Map.Entry<String, String> entry : hash.map().entrySet()) {
+                    writeString(output, entry.getKey());
+                    writeString(output, entry.getValue());
+                }
+            } else if (value instanceof SetVal set) {
+                output.writeByte(4);
+                output.writeInt(set.set().size());
+                for (String item : set.set()) writeString(output, item);
+            } else if (value instanceof ZSetVal zset) {
+                output.writeByte(5);
+                int size = zset.zset().size();
+                output.writeInt(size);
+                List<String> pairs = zset.zset().range(0, size - 1, true);
+                for (int i = 0; i < pairs.size(); i += 2) {
+                    writeString(output, pairs.get(i));
+                    output.writeDouble(Double.parseDouble(pairs.get(i + 1)));
+                }
+            } else {
+                throw new IllegalArgumentException("Unsupported cache value type: " + value.getClass());
+            }
+            output.flush();
+            return bytes.toByteArray();
+        } catch (IOException exception) {
+            throw new IllegalStateException("Unable to encode cache value", exception);
+        }
+    }
+
+    private static CacheValue decodeValue(byte[] bytes) {
+        try {
+            DataInputStream input = new DataInputStream(new ByteArrayInputStream(bytes));
+            CacheValue result = switch (input.readUnsignedByte()) {
+                case 1 -> new StringVal(readString(input));
+                case 2 -> {
+                    int count = readCount(input);
+                    Deque<String> list = new ArrayDeque<>();
+                    for (int i = 0; i < count; i++) list.addLast(readString(input));
+                    yield new ListVal(list);
+                }
+                case 3 -> {
+                    int count = readCount(input);
+                    Map<String, String> hash = new HashMap<>();
+                    for (int i = 0; i < count; i++) hash.put(readString(input), readString(input));
+                    yield new HashVal(hash);
+                }
+                case 4 -> {
+                    int count = readCount(input);
+                    Set<String> set = new HashSet<>();
+                    for (int i = 0; i < count; i++) set.add(readString(input));
+                    yield new SetVal(set);
+                }
+                case 5 -> {
+                    int count = readCount(input);
+                    SkipListZSet zset = new SkipListZSet();
+                    for (int i = 0; i < count; i++) zset.add(readString(input), input.readDouble());
+                    yield new ZSetVal(zset);
+                }
+                default -> throw new IllegalArgumentException("Unknown off-heap cache value type");
+            };
+            if (input.available() != 0) throw new IllegalArgumentException("Trailing bytes in off-heap cache value");
+            return result;
+        } catch (IOException exception) {
+            throw new IllegalArgumentException("Invalid off-heap cache value", exception);
+        }
+    }
+
+    private static int readCount(DataInputStream input) throws IOException {
+        int count = input.readInt();
+        if (count < 0) throw new IllegalArgumentException("Negative off-heap collection length");
+        return count;
+    }
+
+    private static void writeString(DataOutputStream output, String value) throws IOException {
+        byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
+        output.writeInt(encoded.length);
+        output.write(encoded);
+    }
+
+    private static String readString(DataInputStream input) throws IOException {
+        int length = input.readInt();
+        if (length < 0 || length > input.available()) throw new IllegalArgumentException("Invalid string length");
+        return new String(input.readNBytes(length), StandardCharsets.UTF_8);
     }
 
     private static int crc16(byte[] bytes) {

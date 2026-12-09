@@ -14,6 +14,8 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
+import io.netty.util.concurrent.EventExecutorGroup;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollEventLoopGroup;
 import io.netty.channel.epoll.EpollServerSocketChannel;
@@ -57,10 +59,12 @@ public class Main implements Callable<Integer> {
 
         EventLoopGroup boss = useEpoll ? new EpollEventLoopGroup(1) : new NioEventLoopGroup(1);
         EventLoopGroup workers = useEpoll ? new EpollEventLoopGroup() : new NioEventLoopGroup();
+        EventExecutorGroup commandWorkers = new DefaultEventExecutorGroup(
+                Math.max(2, Runtime.getRuntime().availableProcessors()));
 
         try {
             recover(store, aofLogger, snapshotter);
-            store.setEvictionListener(key -> aofLogger.append(List.of("DEL", key)));
+            store.setEvictionListener(key -> aofLogger.appendFromShard(List.of("DEL", key)));
             ServerBootstrap bootstrap = new ServerBootstrap();
             bootstrap.group(boss, workers)
                     .channel(useEpoll ? EpollServerSocketChannel.class : NioServerSocketChannel.class)
@@ -72,7 +76,7 @@ public class Main implements Callable<Integer> {
                         protected void initChannel(SocketChannel channel) {
                             channel.pipeline()
                                     .addLast(new RespDecoder())
-                                    .addLast(new CommandHandler(store, aofLogger, snapshotter));
+                                    .addLast(commandWorkers, new CommandHandler(store, aofLogger, snapshotter));
                         }
                     });
 
@@ -81,8 +85,9 @@ public class Main implements Callable<Integer> {
                     port, useEpoll ? "Linux-epoll" : "Java-NIO", store.getShardCount());
             future.channel().closeFuture().sync();
         } finally {
-            workers.shutdownGracefully();
-            boss.shutdownGracefully();
+            commandWorkers.shutdownGracefully().syncUninterruptibly();
+            workers.shutdownGracefully().syncUninterruptibly();
+            boss.shutdownGracefully().syncUninterruptibly();
             try {
                 aofLogger.close();
             } finally {

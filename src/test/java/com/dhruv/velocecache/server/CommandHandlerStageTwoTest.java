@@ -21,6 +21,17 @@ class CommandHandlerStageTwoTest {
     Path directory;
 
     @Test
+    void multiKeyCommandsFanOutAndKeepMgetArgumentOrder() {
+        try (ShardedStore store = new ShardedStore(4)) {
+            EmbeddedChannel channel = new EmbeddedChannel(new CommandHandler(store));
+            assertEquals("+OK\r\n", send(channel, "MSET", "a", "first", "b", "second", "a", "last"));
+            assertEquals("*4\r\n$4\r\nlast\r\n$-1\r\n$6\r\nsecond\r\n$4\r\nlast\r\n",
+                    send(channel, "MGET", "a", "missing", "b", "a"));
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void ttlCommandsAndSetOptionsWorkOverRespHandler() throws Exception {
         try (ShardedStore store = new ShardedStore(2);
              AofLogger logger = new AofLogger(directory.resolve("appendonly.aof"));
