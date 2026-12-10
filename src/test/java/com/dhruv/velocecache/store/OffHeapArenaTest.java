@@ -46,4 +46,20 @@ class OffHeapArenaTest {
             arena.release(larger);
         }
     }
+
+    @Test
+    void appendUsesAvailableCapacityThenMovesAndReleasesOldSlot() {
+        try (OffHeapArena arena = new OffHeapArena()) {
+            OffHeapArena.Pointer pointer = arena.allocate(new byte[10]);
+            OffHeapArena.Pointer inPlace = arena.append(pointer, new byte[20]);
+            assertEquals(pointer.slabIndex(), inPlace.slabIndex());
+            assertEquals(30, inPlace.length());
+
+            OffHeapArena.Pointer moved = arena.append(inPlace, new byte[40]);
+            assertEquals(70, moved.length());
+            assertThrows(IllegalArgumentException.class, () -> arena.read(inPlace));
+            assertEquals(70, arena.read(moved).length);
+            arena.release(moved);
+        }
+    }
 }

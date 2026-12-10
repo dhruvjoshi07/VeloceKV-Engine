@@ -16,43 +16,78 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     private static final Object AOF_COMMAND_LOCK = new Object();
+    private static final ReentrantLock[] AOF_KEY_LOCKS = createAofKeyLocks();
 
     private final ShardedStore store;
     private final AofLogger aofLogger;
     private final RdbSnapshotter snapshotter;
     private final PubSubBroker pubSubBroker;
+    private final Executor commandExecutor;
     private final ClientSession session = new ClientSession();
+    private final Deque<List<String>> requestQueue = new ArrayDeque<>();
+    private boolean commandInFlight;
 
     public CommandHandler(ShardedStore store) {
-        this(store, null, null, new PubSubBroker());
+        this(store, null, null, new PubSubBroker(), Runnable::run);
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter) {
-        this(store, aofLogger, snapshotter, new PubSubBroker());
+        this(store, aofLogger, snapshotter, new PubSubBroker(), Runnable::run);
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
                           PubSubBroker pubSubBroker) {
+        this(store, aofLogger, snapshotter, pubSubBroker, Runnable::run);
+    }
+
+    public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
+                          PubSubBroker pubSubBroker, Executor commandExecutor) {
         this.store = store;
         this.aofLogger = aofLogger;
         this.snapshotter = snapshotter;
         this.pubSubBroker = java.util.Objects.requireNonNull(pubSubBroker);
+        this.commandExecutor = java.util.Objects.requireNonNull(commandExecutor);
     }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, List<String> cmd) {
-        if (cmd.isEmpty()) return;
+        requestQueue.addLast(List.copyOf(cmd));
+        processNext(ctx);
+    }
+
+    private void processNext(ChannelHandlerContext ctx) {
+        if (commandInFlight || requestQueue.isEmpty()) return;
+        commandInFlight = true;
+        try {
+            processCommand(ctx, requestQueue.removeFirst());
+        } catch (Throwable failure) {
+            completeFailure(ctx, failure);
+        }
+    }
+
+    private void processCommand(ChannelHandlerContext ctx, List<String> cmd) {
+        if (cmd.isEmpty()) {
+            completeCurrentCommand(ctx);
+            return;
+        }
         String op = cmd.get(0).toUpperCase(Locale.ROOT);
         if (session.inPubSubMode() && !isAllowedInPubSubMode(op)) {
             ctx.write(RespEncoder.error(ctx.alloc(), "ERR Can't execute '" + op + "': only (P|S)SUBSCRIBE, "
                     + "UNSUBSCRIBE, PING, QUIT allowed in this context"));
+            completeCurrentCommand(ctx);
             return;
         }
         if (op.equals("MULTI")) {
@@ -62,6 +97,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 session.startTransaction();
                 ctx.write(RespEncoder.simpleString(ctx.alloc(), "OK"));
             }
+            completeCurrentCommand(ctx);
             return;
         }
         if (op.equals("DISCARD")) {
@@ -71,6 +107,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 session.clearTransaction();
                 ctx.write(RespEncoder.simpleString(ctx.alloc(), "OK"));
             }
+            completeCurrentCommand(ctx);
             return;
         }
         if (op.equals("WATCH")) {
@@ -84,6 +121,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 session.queue(cmd);
                 ctx.write(RespEncoder.simpleString(ctx.alloc(), "QUEUED"));
             }
+            completeCurrentCommand(ctx);
             return;
         }
         if (op.equals("EXEC")) {
@@ -92,10 +130,12 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
         }
         if (op.equals("SUBSCRIBE")) {
             handleSubscribe(ctx, cmd);
+            completeCurrentCommand(ctx);
             return;
         }
         if (op.equals("UNSUBSCRIBE")) {
             handleUnsubscribe(ctx, cmd);
+            completeCurrentCommand(ctx);
             return;
         }
         if (op.equals("QUIT")) {
@@ -103,73 +143,164 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             return;
         }
 
-        if (aofLogger != null && needsAofOrdering(op)) {
-            synchronized (AOF_COMMAND_LOCK) {
-                executeWithCommandGate(ctx, cmd, op);
-            }
+        if (op.equals("PING")) {
+            ctx.write(executeCommand(ctx, cmd));
+            completeCurrentCommand(ctx);
+            return;
+        }
+
+        if (aofLogger != null && isMutation(op)) {
+            dispatchCommand(ctx, () -> withAofKeyLocks(cmd, () -> executeWithCommandGate(ctx, cmd, op)));
+        } else if (aofLogger != null && needsAofOrdering(op)) {
+            dispatchCommand(ctx, () -> {
+                synchronized (AOF_COMMAND_LOCK) {
+                    return executeWithCommandGate(ctx, cmd, op);
+                }
+            });
         } else {
-            executeWithCommandGate(ctx, cmd, op);
+            dispatchCommand(ctx, () -> executeWithCommandGate(ctx, cmd, op));
         }
     }
 
-    private void executeWithCommandGate(ChannelHandlerContext ctx, List<String> cmd, String op) {
-        ByteBuf response = op.equals("SAVE") || op.equals("BGREWRITEAOF")
+    private static ReentrantLock[] createAofKeyLocks() {
+        ReentrantLock[] locks = new ReentrantLock[256];
+        for (int i = 0; i < locks.length; i++) locks[i] = new ReentrantLock(true);
+        return locks;
+    }
+
+    private static <T> T withAofKeyLocks(List<String> cmd, Supplier<T> action) {
+        String op = cmd.getFirst().toUpperCase(Locale.ROOT);
+        boolean[] selected = new boolean[AOF_KEY_LOCKS.length];
+        if (op.equals("FLUSHALL")) {
+            Arrays.fill(selected, true);
+        } else if (op.equals("MSET")) {
+            for (int i = 1; i < cmd.size(); i += 2) selectAofKeyLock(selected, cmd.get(i));
+        } else {
+            int firstKey = 1;
+            if (firstKey < cmd.size()) {
+                if (op.equals("DEL")) {
+                    for (int i = firstKey; i < cmd.size(); i++) selectAofKeyLock(selected, cmd.get(i));
+                } else {
+                    selectAofKeyLock(selected, cmd.get(firstKey));
+                }
+            }
+        }
+
+        int[] indexes = new int[selected.length];
+        int count = 0;
+        for (int i = 0; i < selected.length; i++) if (selected[i]) indexes[count++] = i;
+        for (int i = 0; i < count; i++) AOF_KEY_LOCKS[indexes[i]].lock();
+        try {
+            return action.get();
+        } finally {
+            for (int i = count - 1; i >= 0; i--) AOF_KEY_LOCKS[indexes[i]].unlock();
+        }
+    }
+
+    private static void selectAofKeyLock(boolean[] selected, String key) {
+        selected[Math.floorMod(key.hashCode(), selected.length)] = true;
+    }
+
+    private ByteBuf executeWithCommandGate(ChannelHandlerContext ctx, List<String> cmd, String op) {
+        return op.equals("SAVE") || op.equals("BGREWRITEAOF")
                 ? store.executeAtomically(() -> executeCommand(ctx, cmd))
                 : store.withCommandLock(() -> executeCommand(ctx, cmd));
-        ctx.write(response);
+    }
+
+    private void dispatchCommand(ChannelHandlerContext ctx, Supplier<ByteBuf> command) {
+        try {
+            commandExecutor.execute(() -> {
+                try {
+                    completeWithResponse(ctx, command.get());
+                } catch (Throwable failure) {
+                    completeFailure(ctx, failure);
+                }
+            });
+        } catch (RuntimeException failure) {
+            completeFailure(ctx, failure);
+        }
+    }
+
+    private void completeWithResponse(ChannelHandlerContext ctx, ByteBuf response) {
+        runOnChannel(ctx, () -> {
+            if (ctx.channel().isActive()) ctx.writeAndFlush(response);
+            else response.release();
+            completeCurrentCommand(ctx);
+        });
+    }
+
+    private void completeFailure(ChannelHandlerContext ctx, Throwable failure) {
+        runOnChannel(ctx, () -> {
+            String message = failure.getMessage();
+            if (message == null || message.isBlank()) message = failure.getClass().getSimpleName();
+            message = message.replace('\r', ' ').replace('\n', ' ');
+            System.err.println("Command execution failed: " + message);
+            if (ctx.channel().isActive()) {
+                ctx.writeAndFlush(RespEncoder.error(ctx.alloc(), "ERR " + message));
+            }
+            completeCurrentCommand(ctx);
+        });
+    }
+
+    private void completeCurrentCommand(ChannelHandlerContext ctx) {
+        commandInFlight = false;
+        processNext(ctx);
+    }
+
+    private static void runOnChannel(ChannelHandlerContext ctx, Runnable task) {
+        if (ctx.executor().inEventLoop()) task.run();
+        else ctx.executor().execute(task);
     }
 
     private void handleWatch(ChannelHandlerContext ctx, List<String> cmd) {
         if (session.inTransaction()) {
             ctx.write(RespEncoder.error(ctx.alloc(), "ERR WATCH inside MULTI is not allowed"));
+            completeCurrentCommand(ctx);
             return;
         }
         if (cmd.size() < 2) {
             ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'watch'"));
+            completeCurrentCommand(ctx);
             return;
         }
-        store.executeAtomically(() -> {
-            for (String key : cmd.subList(1, cmd.size())) session.watch(key, store.keyVersion(key));
-            return null;
+        dispatchCommand(ctx, () -> {
+            store.executeAtomically(() -> {
+                for (String key : cmd.subList(1, cmd.size())) session.watch(key, store.keyVersion(key));
+                return null;
+            });
+            return RespEncoder.simpleString(ctx.alloc(), "OK");
         });
-        ctx.write(RespEncoder.simpleString(ctx.alloc(), "OK"));
     }
 
     private void handleExec(ChannelHandlerContext ctx, List<String> cmd) {
         if (cmd.size() != 1) {
             ctx.write(RespEncoder.error(ctx.alloc(), "ERR wrong number of arguments for 'exec'"));
+            completeCurrentCommand(ctx);
             return;
         }
         if (!session.inTransaction()) {
             ctx.write(RespEncoder.error(ctx.alloc(), "ERR EXEC without MULTI"));
+            completeCurrentCommand(ctx);
             return;
         }
 
-        java.util.function.Supplier<ByteBuf> execution = () -> {
-            try {
-                for (Map.Entry<String, Long> watched : session.watchedVersions().entrySet()) {
-                    if (store.keyVersion(watched.getKey()) != watched.getValue()) {
-                        return nilArray(ctx);
-                    }
+        List<List<String>> queuedCommands = session.queuedCommands();
+        Map<String, Long> watchedVersions = session.watchedVersions();
+        session.clearTransaction();
+        dispatchCommand(ctx, () -> {
+            Supplier<ByteBuf> execution = () -> {
+                for (Map.Entry<String, Long> watched : watchedVersions.entrySet()) {
+                    if (store.keyVersion(watched.getKey()) != watched.getValue()) return nilArray(ctx);
                 }
                 List<ByteBuf> responses = new ArrayList<>();
-                for (List<String> queued : session.queuedCommands()) {
-                    responses.add(executeCommand(ctx, queued));
-                }
+                for (List<String> queued : queuedCommands) responses.add(executeCommand(ctx, queued));
                 return encodeRawArray(ctx, responses);
-            } finally {
-                session.clearTransaction();
-            }
-        };
-        ByteBuf response;
-        if (aofLogger == null) {
-            response = store.executeAtomically(execution);
-        } else {
+            };
+            if (aofLogger == null) return store.executeAtomically(execution);
             synchronized (AOF_COMMAND_LOCK) {
-                response = store.executeAtomically(execution);
+                return store.executeAtomically(execution);
             }
-        }
-        ctx.write(response);
+        });
     }
 
     private static ByteBuf nilArray(ChannelHandlerContext ctx) {
@@ -644,6 +775,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         pubSubBroker.unsubscribeAll(ctx.channel());
         session.clearSubscriptions();
+        requestQueue.clear();
         super.channelInactive(ctx);
     }
 

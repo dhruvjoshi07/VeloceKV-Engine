@@ -78,8 +78,8 @@ public class Main implements Callable<Integer> {
                         protected void initChannel(SocketChannel channel) {
                             channel.pipeline()
                                     .addLast(new RespDecoder())
-                                    .addLast(commandWorkers,
-                                            new CommandHandler(store, aofLogger, snapshotter, pubSubBroker));
+                                    .addLast(new CommandHandler(store, aofLogger, snapshotter,
+                                            pubSubBroker, commandWorkers));
                         }
                     });
 

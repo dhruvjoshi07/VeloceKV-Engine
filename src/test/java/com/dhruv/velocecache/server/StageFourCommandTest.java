@@ -6,9 +6,14 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StageFourCommandTest {
@@ -106,6 +111,44 @@ class StageFourCommandTest {
             assertEquals("*2\r\n$4\r\npong\r\n$2\r\nok\r\n", send(channel, "PING", "ok"));
             assertEquals("-ERR Can't execute 'SET': only (P|S)SUBSCRIBE, UNSUBSCRIBE, PING, QUIT allowed in this context\r\n",
                     send(channel, "SET", "key", "value"));
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void pingRemainsResponsiveWhileAnotherConnectionWaitsForCommandWork() {
+        try (ShardedStore store = new ShardedStore(1)) {
+            Queue<Runnable> pendingWork = new ArrayDeque<>();
+            Executor delayedExecutor = pendingWork::add;
+            EmbeddedChannel client = new EmbeddedChannel(
+                    new CommandHandler(store, null, null, new PubSubBroker(), delayedExecutor));
+            EmbeddedChannel probe = new EmbeddedChannel(
+                    new CommandHandler(store, null, null, new PubSubBroker(), delayedExecutor));
+
+            client.writeInbound(List.of("SET", "key", "value"));
+            assertEquals(1, pendingWork.size());
+            assertNull(client.readOutbound());
+            assertEquals("+PONG\r\n", send(probe, "PING"));
+
+            pendingWork.remove().run();
+            client.runPendingTasks();
+            assertEquals("+OK\r\n", receive(client));
+            client.finishAndReleaseAll();
+            probe.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void rejectedCommandWorkReturnsAnErrorAndKeepsConnectionUsable() {
+        try (ShardedStore store = new ShardedStore(1)) {
+            Executor rejectedExecutor = command -> {
+                throw new RejectedExecutionException("executor stopped");
+            };
+            EmbeddedChannel channel = new EmbeddedChannel(
+                    new CommandHandler(store, null, null, new PubSubBroker(), rejectedExecutor));
+
+            assertEquals("-ERR executor stopped\r\n", send(channel, "SET", "key", "value"));
+            assertEquals("+PONG\r\n", send(channel, "PING"));
             channel.finishAndReleaseAll();
         }
     }

@@ -107,20 +107,55 @@ public final class OffHeapArena implements AutoCloseable {
 
     public byte[] read(Pointer pointer) {
         ensureOpen();
-        if (pointer.slabClass == SIZE_CLASSES.length) {
-            LargeBlock block = largeBlock(pointer);
-            if (pointer.offset != 0 || pointer.length < 0 || pointer.length > block.memory.byteSize()) {
-                throw new IllegalArgumentException("Invalid off-heap pointer bounds");
+        return segment(pointer).asSlice(pointer.offset, pointer.length).toArray(ValueLayout.JAVA_BYTE);
+    }
+
+    public byte readByte(Pointer pointer, int index) {
+        ensureOpen();
+        if (index < 0 || index >= pointer.length) throw new IllegalArgumentException("Invalid off-heap read index");
+        return segment(pointer).get(ValueLayout.JAVA_BYTE, (long) pointer.offset + index);
+    }
+
+    public int readInt(Pointer pointer, int index) {
+        if (index < 0 || (long) index + Integer.BYTES > pointer.length) {
+            throw new IllegalArgumentException("Invalid off-heap integer read index");
+        }
+        int value = 0;
+        for (int i = 0; i < Integer.BYTES; i++) {
+            value = (value << 8) | (readByte(pointer, index + i) & 0xFF);
+        }
+        return value;
+    }
+
+    public void writeInt(Pointer pointer, int index, int value) {
+        ensureOpen();
+        if (index < 0 || (long) index + Integer.BYTES > pointer.length) {
+            throw new IllegalArgumentException("Invalid off-heap integer write index");
+        }
+        for (int i = 0; i < Integer.BYTES; i++) {
+            int shift = (Integer.BYTES - 1 - i) * 8;
+            segment(pointer).set(ValueLayout.JAVA_BYTE, (long) pointer.offset + index + i,
+                    (byte) (value >>> shift));
+        }
+    }
+
+    public Pointer append(Pointer pointer, byte[] suffix) {
+        ensureOpen();
+        MemorySegment current = segment(pointer);
+        int newLength = Math.addExact(pointer.length, suffix.length);
+        if (newLength <= capacity(pointer)) {
+            if (suffix.length > 0) {
+                current.asSlice((long) pointer.offset + pointer.length, suffix.length)
+                        .copyFrom(MemorySegment.ofArray(suffix));
             }
-            return block.memory.asSlice(pointer.offset, pointer.length).toArray(ValueLayout.JAVA_BYTE);
+            return new Pointer(pointer.slabClass, pointer.slabIndex, pointer.offset, newLength);
         }
-        Slab slab = slab(pointer);
-        if (pointer.length < 0 || !slab.isAllocated(pointer.offset)
-                || pointer.length > slab.blockSize
-                || (long) pointer.offset + pointer.length > slab.memory.byteSize()) {
-            throw new IllegalArgumentException("Invalid off-heap pointer bounds");
-        }
-        return slab.memory.asSlice(pointer.offset, pointer.length).toArray(ValueLayout.JAVA_BYTE);
+        byte[] combined = new byte[newLength];
+        MemorySegment.ofArray(combined).copyFrom(current.asSlice(pointer.offset, pointer.length));
+        System.arraycopy(suffix, 0, combined, pointer.length, suffix.length);
+        Pointer replacement = allocate(combined);
+        release(pointer);
+        return replacement;
     }
 
     public void release(Pointer pointer) {
@@ -158,8 +193,30 @@ public final class OffHeapArena implements AutoCloseable {
         return classSlabs.get(pointer.slabIndex);
     }
 
+    private MemorySegment segment(Pointer pointer) {
+        if (pointer.slabClass == SIZE_CLASSES.length) {
+            LargeBlock block = largeBlock(pointer);
+            if (pointer.offset != 0 || pointer.length < 0 || pointer.length > block.memory.byteSize()) {
+                throw new IllegalArgumentException("Invalid off-heap pointer bounds");
+            }
+            return block.memory;
+        }
+        Slab slab = slab(pointer);
+        if (pointer.length < 0 || !slab.isAllocated(pointer.offset)
+                || pointer.length > slab.blockSize
+                || (long) pointer.offset + pointer.length > slab.memory.byteSize()) {
+            throw new IllegalArgumentException("Invalid off-heap pointer bounds");
+        }
+        return slab.memory;
+    }
+
+    private int capacity(Pointer pointer) {
+        if (pointer.slabClass == SIZE_CLASSES.length) return Math.toIntExact(largeBlock(pointer).memory.byteSize());
+        return slab(pointer).blockSize;
+    }
+
     private Pointer allocateLarge(byte[] bytes) {
-        int size = alignedLargeBlockSize(bytes.length);
+        int size = largeBlockCapacity(bytes.length);
         LargeBlock block = new LargeBlock(size);
         if (bytes.length > 0) block.memory.asSlice(0, bytes.length).copyFrom(MemorySegment.ofArray(bytes));
         int index = largeBlocks.size();
@@ -183,10 +240,14 @@ public final class OffHeapArena implements AutoCloseable {
         return SIZE_CLASSES.length;
     }
 
-    private static int alignedLargeBlockSize(int length) {
-        long aligned = ((long) length + 7L) & ~7L;
-        if (aligned > Integer.MAX_VALUE) throw new IllegalArgumentException("Off-heap value is too large");
-        return (int) Math.max(8, aligned);
+    private static int largeBlockCapacity(int length) {
+        long capacity = 8;
+        while (capacity < length && capacity <= Integer.MAX_VALUE / 2L) capacity <<= 1;
+        if (capacity < length) {
+            capacity = ((long) length + 7L) & ~7L;
+        }
+        if (capacity > Integer.MAX_VALUE) throw new IllegalArgumentException("Off-heap value is too large");
+        return (int) capacity;
     }
 
     private void ensureOpen() {

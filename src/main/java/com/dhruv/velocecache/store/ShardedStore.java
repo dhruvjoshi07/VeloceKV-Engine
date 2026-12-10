@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -116,17 +117,31 @@ public class ShardedStore implements AutoCloseable {
                           OffHeapEntry previous, boolean preserveMetadata) {
         byte[] encoded = encodeValue(value);
         long estimatedBytes = estimateBytes(value);
+        putEncodedValue(shard, key, encoded, estimatedBytes, expiresAt, previous, preserveMetadata);
+    }
+
+    private void putEncodedValue(Shard shard, String key, byte[] encoded, long estimatedBytes,
+                                 long expiresAt, OffHeapEntry previous, boolean preserveMetadata) {
+        if (maxMemoryBytes == 0) {
+            putValueWithoutCapacityCheck(shard, key, expiresAt, estimatedBytes, encoded, previous, preserveMetadata);
+            return;
+        }
         synchronized (memoryLock) {
             ensureCapacity(shard, key, estimatedBytes);
-            OffHeapArena.Pointer pointer = shard.arena.allocate(encoded);
-            OffHeapEntry replacement = preserveMetadata && previous != null
-                    ? previous.replaceValue(pointer, expiresAt, estimatedBytes)
-                    : new OffHeapEntry(pointer, expiresAt, estimatedBytes);
-            OffHeapEntry old = shard.entries.put(key, replacement);
-            usedMemoryBytes.addAndGet(estimatedBytes - (old == null ? 0 : old.estimatedBytes()));
-            if (old != null) shard.arena.release(old.pointer());
-            markMutated(shard, key);
+            putValueWithoutCapacityCheck(shard, key, expiresAt, estimatedBytes, encoded, previous, preserveMetadata);
         }
+    }
+
+    private void putValueWithoutCapacityCheck(Shard shard, String key, long expiresAt, long estimatedBytes,
+                                              byte[] encoded, OffHeapEntry previous, boolean preserveMetadata) {
+        OffHeapArena.Pointer pointer = shard.arena.allocate(encoded);
+        OffHeapEntry replacement = preserveMetadata && previous != null
+                ? previous.replaceValue(pointer, expiresAt, estimatedBytes)
+                : new OffHeapEntry(pointer, expiresAt, estimatedBytes);
+        OffHeapEntry old = shard.entries.put(key, replacement);
+        usedMemoryBytes.addAndGet(estimatedBytes - (old == null ? 0 : old.estimatedBytes()));
+        if (old != null) shard.arena.release(old.pointer());
+        markMutated(shard, key);
     }
 
     private void ensureCapacity(Shard shard, String key, long newEntryBytes) {
@@ -378,15 +393,95 @@ public class ShardedStore implements AutoCloseable {
     }
 
     public int push(String key, boolean left, List<String> values) {
-        final int[] size = new int[1];
-        mutate(key, ListVal.class, () -> new ListVal(new ArrayDeque<>()), list -> {
-            for (String item : values) {
-                if (left) list.list().addFirst(item);
-                else list.list().addLast(item);
+        if (left) return pushLeft(key, values);
+        return pushRight(key, values);
+    }
+
+    private int pushRight(String key, List<String> values) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
+            if (current != null && shard.arena.readByte(current.pointer(), 0) == 8) {
+                int oldCount = shard.arena.readInt(current.pointer(), 1);
+                int newCount = Math.addExact(oldCount, values.size());
+                byte[] suffix = encodeListSuffix(values);
+                long estimate = Math.addExact(current.estimatedBytes(), estimateListItems(values));
+                if (maxMemoryBytes == 0) {
+                    appendListWithoutCapacityCheck(shard, key, current, suffix, newCount, estimate);
+                } else synchronized (memoryLock) {
+                    ensureCapacity(shard, key, estimate);
+                    appendListWithoutCapacityCheck(shard, key, current, suffix, newCount, estimate);
+                }
+                return newCount;
             }
-            size[0] = list.list().size();
+
+            CacheValue existing = current == null ? null : readValue(shard, current);
+            if (existing != null && !(existing instanceof ListVal)) throw new WrongTypeException();
+            Deque<String> list = existing == null
+                    ? new ArrayDeque<>() : new ArrayDeque<>(((ListVal) existing).list());
+            for (String item : values) list.addLast(item);
+            ListVal listValue = new ListVal(list);
+            putEncodedValue(shard, key, encodeList(list, 8, false), estimateBytes(listValue),
+                    current == null ? -1L : current.expiresAt(), current, true);
+            return list.size();
         });
-        return size[0];
+    }
+
+    private int pushLeft(String key, List<String> values) {
+        Shard shard = shardFor(key);
+        return shard.executor.call(() -> {
+            OffHeapEntry current = getValidEntry(shard, key, true);
+            if (current != null && shard.arena.readByte(current.pointer(), 0) == 7) {
+                int oldCount = shard.arena.readInt(current.pointer(), 1);
+                int newCount = Math.addExact(oldCount, values.size());
+                byte[] suffix = encodeListSuffix(values);
+                long estimate = Math.addExact(current.estimatedBytes(), estimateListItems(values));
+                if (maxMemoryBytes == 0) {
+                    appendListWithoutCapacityCheck(shard, key, current, suffix, newCount, estimate);
+                } else synchronized (memoryLock) {
+                    ensureCapacity(shard, key, estimate);
+                    appendListWithoutCapacityCheck(shard, key, current, suffix, newCount, estimate);
+                }
+                return newCount;
+            }
+
+            CacheValue existing = current == null ? null : readValue(shard, current);
+            if (existing != null && !(existing instanceof ListVal)) throw new WrongTypeException();
+            Deque<String> list = existing == null
+                    ? new ArrayDeque<>() : new ArrayDeque<>(((ListVal) existing).list());
+            for (String item : values) list.addFirst(item);
+            putValue(shard, key, new ListVal(list), current == null ? -1L : current.expiresAt(), current, true);
+            return list.size();
+        });
+    }
+
+    private void appendListWithoutCapacityCheck(Shard shard, String key, OffHeapEntry current,
+                                                byte[] suffix, int newCount, long estimate) {
+        OffHeapArena.Pointer pointer = shard.arena.append(current.pointer(), suffix);
+        shard.arena.writeInt(pointer, 1, newCount);
+        shard.entries.put(key, current.replaceValue(pointer, current.expiresAt(), estimate));
+        usedMemoryBytes.addAndGet(estimate - current.estimatedBytes());
+        markMutated(shard, key);
+    }
+
+    private static long estimateListItems(List<String> values) {
+        long estimate = 0;
+        for (String value : values) {
+            estimate = Math.addExact(estimate, Math.addExact(16L, value.length() * 2L));
+        }
+        return estimate;
+    }
+
+    private static byte[] encodeListSuffix(List<String> values) {
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream output = new DataOutputStream(bytes);
+            for (String value : values) writeString(output, value);
+            output.flush();
+            return bytes.toByteArray();
+        } catch (IOException exception) {
+            throw new UncheckedIOException("Unable to encode list values", exception);
+        }
     }
 
     public String pop(String key, boolean left) {
@@ -818,16 +913,13 @@ public class ShardedStore implements AutoCloseable {
     }
 
     private static byte[] encodeValue(CacheValue value) {
+        if (value instanceof ListVal list) return encodeList(list.list(), 7, true);
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream output = new DataOutputStream(bytes);
             if (value instanceof StringVal string) {
                 output.writeByte(1);
                 writeString(output, string.value());
-            } else if (value instanceof ListVal list) {
-                output.writeByte(2);
-                output.writeInt(list.list().size());
-                for (String item : list.list()) writeString(output, item);
             } else if (value instanceof HashVal hash) {
                 output.writeByte(3);
                 output.writeInt(hash.map().size());
@@ -870,12 +962,39 @@ public class ShardedStore implements AutoCloseable {
         }
     }
 
+    private static byte[] encodeList(Deque<String> list, int tag, boolean reverse) {
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream output = new DataOutputStream(bytes);
+            output.writeByte(tag);
+            output.writeInt(list.size());
+            var iterator = reverse ? list.descendingIterator() : list.iterator();
+            while (iterator.hasNext()) writeString(output, iterator.next());
+            output.flush();
+            return bytes.toByteArray();
+        } catch (IOException exception) {
+            throw new IllegalStateException("Unable to encode cache list", exception);
+        }
+    }
+
     private static CacheValue decodeValue(byte[] bytes) {
         try {
             DataInputStream input = new DataInputStream(new ByteArrayInputStream(bytes));
             CacheValue result = switch (input.readUnsignedByte()) {
                 case 1 -> new StringVal(readString(input));
                 case 2 -> {
+                    int count = readCount(input);
+                    Deque<String> list = new ArrayDeque<>();
+                    for (int i = 0; i < count; i++) list.addLast(readString(input));
+                    yield new ListVal(list);
+                }
+                case 7 -> {
+                    int count = readCount(input);
+                    Deque<String> list = new ArrayDeque<>();
+                    for (int i = 0; i < count; i++) list.addFirst(readString(input));
+                    yield new ListVal(list);
+                }
+                case 8 -> {
                     int count = readCount(input);
                     Deque<String> list = new ArrayDeque<>();
                     for (int i = 0; i < count; i++) list.addLast(readString(input));

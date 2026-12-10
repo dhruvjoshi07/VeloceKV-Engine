@@ -112,4 +112,38 @@ class ShardedStoreTest {
         assertThrows(WrongTypeException.class, () -> store.zrange("key", 0, -1, false));
         assertThrows(NumberFormatException.class, () -> store.incrBy("key", 1));
     }
+
+    @Test
+    void leftPushUsesAppendOptimizedOffHeapEncodingWithoutChangingListOrder() {
+        try (ShardedStore store = new ShardedStore(1)) {
+            assertEquals(2, store.push("list", true, List.of("a", "b")));
+            assertEquals(3, store.push("list", true, List.of("c")));
+            assertEquals(4, store.push("list", false, List.of("d")));
+            assertEquals(List.of("c", "b", "a", "d"), store.lrange("list", 0, -1));
+            assertEquals("c", store.pop("list", true));
+            assertEquals(List.of("b", "a", "d"), store.lrange("list", 0, -1));
+        }
+    }
+
+    @Test
+    void rightPushUsesAppendOptimizedEncodingAndPreservesOrderAcrossDirectionChanges() {
+        try (ShardedStore store = new ShardedStore(1)) {
+            assertEquals(2, store.push("list", true, List.of("b", "a")));
+            assertEquals(4, store.push("list", false, List.of("c", "d")));
+            assertEquals(List.of("a", "b", "c", "d"), store.lrange("list", 0, -1));
+            assertEquals(6, store.push("list", true, List.of("x", "y")));
+            assertEquals(7, store.push("list", false, List.of("e")));
+            assertEquals(List.of("y", "x", "a", "b", "c", "d", "e"), store.lrange("list", 0, -1));
+        }
+    }
+
+    @Test
+    void repeatedLeftPushesScaleWithoutReencodingTheEntireList() {
+        try (ShardedStore store = new ShardedStore(1)) {
+            for (int i = 0; i < 20_000; i++) store.push("mylist", true, List.of("x"));
+            assertEquals(20_000, store.llen("mylist"));
+            assertEquals(List.of("x", "x", "x"), store.lrange("mylist", 0, 2));
+            assertEquals(0, store.pop("mylist", true).compareTo("x"));
+        }
+    }
 }
