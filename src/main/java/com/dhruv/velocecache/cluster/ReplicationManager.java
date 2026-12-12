@@ -71,8 +71,16 @@ public final class ReplicationManager implements AutoCloseable {
         return replicaOffset;
     }
 
+    public int localPort() {
+        return localPort;
+    }
+
     public String masterRunId() {
         return backlog.masterRunId();
+    }
+
+    public String upstreamRunId() {
+        return knownRunId;
     }
 
     public long masterOffset() {

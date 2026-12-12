@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: velocecache
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - veloce-master:8080
+          - veloce-replica-1:8081
+          - veloce-replica-2:8082

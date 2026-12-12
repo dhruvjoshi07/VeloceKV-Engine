@@ -90,6 +90,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, List<String> cmd) {
+        store.recordCommandProcessed();
         requestQueue.addLast(List.copyOf(cmd));
         processNext(ctx);
     }

@@ -49,6 +49,8 @@ public class ShardedStore implements AutoCloseable {
     private final Shard[] shards;
     private final int mask;
     private final AtomicLong totalCommands = new AtomicLong();
+    private final AtomicLong commandsProcessed = new AtomicLong();
+    private final AtomicLong evictedKeysTotal = new AtomicLong();
     private final AtomicLong usedMemoryBytes = new AtomicLong();
     private final Object memoryLock = new Object();
     private final ReentrantReadWriteLock commandGate = new ReentrantReadWriteLock();
@@ -156,6 +158,7 @@ public class ShardedStore implements AutoCloseable {
             OffHeapEntry removed = shard.entries.get(victim);
             if (removed != null) {
                 removeEntry(shard, victim, removed);
+                evictedKeysTotal.incrementAndGet();
                 evictionListener.accept(victim);
             }
             required = usedMemoryBytes.get() - existingBytes + newEntryBytes;
@@ -798,6 +801,10 @@ public class ShardedStore implements AutoCloseable {
     public long getUsedMemoryBytes() { return usedMemoryBytes.get(); }
     public long getMaxMemoryBytes() { return maxMemoryBytes; }
     public EvictionPolicy getEvictionPolicy() { return evictionPolicy; }
+    public long getCommandsProcessed() { return commandsProcessed.get(); }
+    public long getEvictedKeysTotal() { return evictedKeysTotal.get(); }
+    public void recordCommandProcessed() { commandsProcessed.incrementAndGet(); }
+    public long getKeyCount() { return dbSize(); }
     public void setEvictionListener(Consumer<String> listener) {
         evictionListener = java.util.Objects.requireNonNull(listener);
     }

@@ -8,6 +8,7 @@ import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
 import com.dhruv.velocecache.server.CommandHandler;
 import com.dhruv.velocecache.server.PubSubBroker;
+import com.dhruv.velocecache.studio.HttpStudioServer;
 import com.dhruv.velocecache.store.EvictionPolicy;
 import com.dhruv.velocecache.store.ShardedStore;
 import io.netty.bootstrap.ServerBootstrap;
@@ -65,10 +66,22 @@ public class Main implements Callable<Integer> {
             description = "Cluster peer failure timeout in milliseconds (default: 4000)")
     private long clusterNodeTimeoutMs = 4_000;
 
+    @Option(names = "--replicaof", arity = "2",
+            description = "Start as a replica of the specified host and port")
+    private String[] replicaOf;
+
+    @Option(names = "--http-port", description = "Studio HTTP and WebSocket port (default: 8080)")
+    private int httpPort = 8080;
+
+    @Option(names = "--http-host", description = "Studio bind address (default: 127.0.0.1)")
+    private String httpHost = "127.0.0.1";
+
     @Override
     public Integer call() throws Exception {
         boolean useEpoll = Epoll.isAvailable();
         EvictionPolicy evictionPolicy = EvictionPolicy.parse(eviction);
+        int replicaPort = validateReplicaOf();
+        if (httpPort < 0 || httpPort > 65_535) throw new IllegalArgumentException("HTTP port is out of range");
         Files.createDirectories(dataDir);
         ShardedStore store = new ShardedStore(shards, maxMemoryBytes, evictionPolicy);
         AofLogger aofLogger = new AofLogger(dataDir.resolve("appendonly.aof"));
@@ -82,6 +95,7 @@ public class Main implements Callable<Integer> {
         AiCommandService aiCommandService = null;
         ReplicationManager replicationManager = null;
         GossipClusterService gossipClusterService = null;
+        HttpStudioServer httpStudioServer = null;
 
         try {
             aiCommandService = AiCommandService.create(store, onnxModelDirectory);
@@ -116,10 +130,18 @@ public class Main implements Callable<Integer> {
                     });
 
             ChannelFuture future = bootstrap.bind(port).sync();
-            System.out.printf("[INFO] VeloceCache (JRedis v0.1) started on port %d | Transport: %s | Shards: %d%n",
-                    port, useEpoll ? "Linux-epoll" : "Java-NIO", store.getShardCount());
+            if (replicaOf != null) {
+                replication.replicateOf(replicaOf[0], replicaPort);
+                gossip.addPeer(replicaOf[0], replicaPort);
+            }
+            httpStudioServer = new HttpStudioServer(httpHost, httpPort, store, replication,
+                    gossip, commandService, aofLogger, snapshotter, pubSubBroker).start();
+            System.out.printf("[INFO] VeloceCache started | RESP %d | Studio http://%s:%d | Transport: %s | Shards: %d%n",
+                    port, httpHost, httpStudioServer.boundPort(),
+                    useEpoll ? "Linux-epoll" : "Java-NIO", store.getShardCount());
             future.channel().closeFuture().sync();
         } finally {
+            if (httpStudioServer != null) httpStudioServer.close();
             if (gossipClusterService != null) gossipClusterService.close();
             if (replicationManager != null) replicationManager.close();
             commandWorkers.shutdownGracefully().syncUninterruptibly();
@@ -140,6 +162,18 @@ public class Main implements Callable<Integer> {
             }
         }
         return 0;
+    }
+
+    private int validateReplicaOf() {
+        if (replicaOf == null) return -1;
+        if (replicaOf.length != 2 || replicaOf[0].isBlank()) {
+            throw new IllegalArgumentException("--replicaof requires a host and port");
+        }
+        int upstreamPort = Integer.parseInt(replicaOf[1]);
+        if (upstreamPort < 1 || upstreamPort > 65_535) {
+            throw new IllegalArgumentException("--replicaof port is out of range");
+        }
+        return upstreamPort;
     }
 
     private static void recover(ShardedStore store, AofLogger aofLogger,
