@@ -1,5 +1,6 @@
 package com.dhruv.velocecache;
 
+import com.dhruv.velocecache.ai.AiCommandService;
 import com.dhruv.velocecache.protocol.RespDecoder;
 import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
@@ -49,6 +50,10 @@ public class Main implements Callable<Integer> {
     @Option(names = "--data-dir", description = "Directory for RDB and AOF data (default: ./data)")
     private Path dataDir = Path.of("./data");
 
+    @Option(names = "--onnx-model-dir",
+            description = "Optional directory containing all-MiniLM-L6-v2.onnx and vocab.txt")
+    private Path onnxModelDirectory;
+
     @Override
     public Integer call() throws Exception {
         boolean useEpoll = Epoll.isAvailable();
@@ -63,8 +68,11 @@ public class Main implements Callable<Integer> {
         EventLoopGroup workers = useEpoll ? new EpollEventLoopGroup() : new NioEventLoopGroup();
         EventExecutorGroup commandWorkers = new DefaultEventExecutorGroup(
                 Math.max(2, Runtime.getRuntime().availableProcessors()));
+        AiCommandService aiCommandService = null;
 
         try {
+            aiCommandService = AiCommandService.create(store, onnxModelDirectory);
+            AiCommandService commandService = aiCommandService;
             recover(store, aofLogger, snapshotter);
             store.setEvictionListener(key -> aofLogger.appendFromShard(List.of("DEL", key)));
             ServerBootstrap bootstrap = new ServerBootstrap();
@@ -79,7 +87,7 @@ public class Main implements Callable<Integer> {
                             channel.pipeline()
                                     .addLast(new RespDecoder())
                                     .addLast(new CommandHandler(store, aofLogger, snapshotter,
-                                            pubSubBroker, commandWorkers));
+                                            pubSubBroker, commandService, commandWorkers));
                         }
                     });
 
@@ -97,7 +105,11 @@ public class Main implements Callable<Integer> {
                 try {
                     snapshotter.close();
                 } finally {
-                    store.close();
+                    try {
+                        if (aiCommandService != null) aiCommandService.close();
+                    } finally {
+                        store.close();
+                    }
                 }
             }
         }

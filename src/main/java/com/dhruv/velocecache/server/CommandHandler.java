@@ -1,5 +1,7 @@
 package com.dhruv.velocecache.server;
 
+import com.dhruv.velocecache.ai.AiCommandService;
+import com.dhruv.velocecache.ai.HnswIndex;
 import com.dhruv.velocecache.protocol.RespEncoder;
 import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
@@ -35,6 +37,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     private final AofLogger aofLogger;
     private final RdbSnapshotter snapshotter;
     private final PubSubBroker pubSubBroker;
+    private final AiCommandService aiCommandService;
     private final Executor commandExecutor;
     private final ClientSession session = new ClientSession();
     private final Deque<List<String>> requestQueue = new ArrayDeque<>();
@@ -55,10 +58,17 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
                           PubSubBroker pubSubBroker, Executor commandExecutor) {
+        this(store, aofLogger, snapshotter, pubSubBroker, null, commandExecutor);
+    }
+
+    public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
+                          PubSubBroker pubSubBroker, AiCommandService aiCommandService,
+                          Executor commandExecutor) {
         this.store = store;
         this.aofLogger = aofLogger;
         this.snapshotter = snapshotter;
         this.pubSubBroker = java.util.Objects.requireNonNull(pubSubBroker);
+        this.aiCommandService = aiCommandService;
         this.commandExecutor = java.util.Objects.requireNonNull(commandExecutor);
     }
 
@@ -673,6 +683,61 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                         StreamId.parse(cmd.get(index + 2)), count);
                 yield entries.isEmpty() ? nilArray(ctx) : encodeXRead(ctx, cmd.get(index + 1), entries);
             }
+            case "VADD" -> {
+                if (cmd.size() < 4) throw new IllegalArgumentException("wrong number of arguments for 'vadd'");
+                if (aiCommandService == null) yield RespEncoder.error(alloc, "ERR AI commands are not configured");
+                aiCommandService.add(cmd.get(1), cmd.get(2), parseVector(cmd, 3));
+                yield RespEncoder.integer(alloc, 1);
+            }
+            case "VSEARCH" -> {
+                if (cmd.size() < 4) throw new IllegalArgumentException("wrong number of arguments for 'vsearch'");
+                if (aiCommandService == null) yield RespEncoder.error(alloc, "ERR AI commands are not configured");
+                int topK = Integer.parseInt(cmd.get(2));
+                if (topK < 0) throw new IllegalArgumentException("topK cannot be negative");
+                List<String> results = new ArrayList<>();
+                for (HnswIndex.SearchResult result : aiCommandService.search(
+                        cmd.get(1), topK, parseVector(cmd, 3))) {
+                    results.add(result.id());
+                    results.add(String.format(Locale.ROOT, "%.4f", result.score()));
+                }
+                yield RespEncoder.array(alloc, results);
+            }
+            case "VDEL" -> {
+                if (cmd.size() != 3) throw new IllegalArgumentException("wrong number of arguments for 'vdel'");
+                if (aiCommandService == null) yield RespEncoder.error(alloc, "ERR AI commands are not configured");
+                yield RespEncoder.integer(alloc, aiCommandService.delete(cmd.get(1), cmd.get(2)) ? 1 : 0);
+            }
+            case "SEMANTIC.SET" -> {
+                if (cmd.size() != 3 && cmd.size() != 5) {
+                    throw new IllegalArgumentException("wrong number of arguments for 'semantic.set'");
+                }
+                if (aiCommandService == null) yield RespEncoder.error(alloc, "ERR AI commands are not configured");
+                long ttlMillis = 0;
+                if (cmd.size() == 5) {
+                    if (!cmd.get(3).equalsIgnoreCase("EX")) {
+                        throw new IllegalArgumentException("expected EX seconds");
+                    }
+                    long seconds = Long.parseLong(cmd.get(4));
+                    if (seconds <= 0) throw new IllegalArgumentException("expiry must be positive");
+                    ttlMillis = Math.multiplyExact(seconds, 1000L);
+                }
+                aiCommandService.semanticSet(cmd.get(1), cmd.get(2), ttlMillis);
+                yield RespEncoder.simpleString(alloc, "OK");
+            }
+            case "SEMANTIC.GET" -> {
+                if (cmd.size() != 2 && cmd.size() != 4) {
+                    throw new IllegalArgumentException("wrong number of arguments for 'semantic.get'");
+                }
+                if (aiCommandService == null) yield RespEncoder.error(alloc, "ERR AI commands are not configured");
+                float threshold = 0.88f;
+                if (cmd.size() == 4) {
+                    if (!cmd.get(2).equalsIgnoreCase("THRESHOLD")) {
+                        throw new IllegalArgumentException("expected THRESHOLD value");
+                    }
+                    threshold = Float.parseFloat(cmd.get(3));
+                }
+                yield RespEncoder.bulkString(alloc, aiCommandService.semanticGet(cmd.get(1), threshold));
+            }
             default -> RespEncoder.error(alloc, "ERR unknown command '" + op + "'");
             };
         } catch (WrongTypeException e) {
@@ -726,6 +791,17 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
         int count = Integer.parseInt(value);
         if (count <= 0) throw new IllegalArgumentException("COUNT must be positive");
         return count;
+    }
+
+    private static float[] parseVector(List<String> command, int start) {
+        float[] vector = new float[command.size() - start];
+        for (int i = start; i < command.size(); i++) {
+            float value = Float.parseFloat(command.get(i));
+            if (!Float.isFinite(value)) throw new IllegalArgumentException("vector values must be finite");
+            vector[i - start] = value;
+        }
+        if (vector.length == 0) throw new IllegalArgumentException("vector cannot be empty");
+        return vector;
     }
 
     private static StreamId rangeBound(String value) {

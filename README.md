@@ -19,6 +19,7 @@ A Redis-compatible, sharded in-memory key-value server written in Java 21.
 - Strict `WRONGTYPE` responses for operations against incompatible value types
 - Passive and background TTL expiry, estimated-memory limits, and LRU/LFU eviction
 - RESP append-only logging and CRC32-checked binary snapshots
+- SIMD-accelerated vector math, approximate HNSW vector search, and semantic prompt caching
 
 ## Requirements
 
@@ -39,6 +40,7 @@ and native access for tests.
 
 ```bash
 java --enable-preview --enable-native-access=ALL-UNNAMED \
+  --add-modules jdk.incubator.vector \
   -jar target/veloce-cache-0.1.0-SNAPSHOT.jar \
   --port 6379 --shards 8 --maxmemory 67108864 \
   --eviction allkeys-lru --data-dir ./data
@@ -48,12 +50,20 @@ Available eviction policies are `allkeys-lru` (default), `volatile-lru`,
 `allkeys-lfu`, and `noeviction`. Set `--maxmemory 0` for no configured limit.
 The data directory stores `appendonly.aof` and `dump.rdb`; the AOF is used for
 recovery when it contains commands, otherwise the RDB snapshot is loaded.
+Vector indexes and semantic embeddings are in-memory. By default, semantic
+embeddings use a deterministic hashing fallback; pass `--onnx-model-dir ./models`
+to load `all-MiniLM-L6-v2.onnx` and `vocab.txt` for ONNX embeddings.
+HNSW uses `M=16`, `efConstruction=200`, and `efSearch=100`; the search beam is
+100 because the suggested value of 50 did not reach 90% recall in the 5,000-vector test.
 
 Persistence commands include `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`.
 Expiration commands include `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, and `PERSIST`;
 `SET` supports `EX`, `PX`, `NX`, and `XX`.
 Transactions use optimistic `WATCH` checks, Pub/Sub supports channel subscriptions,
 and streams support explicit or generated IDs with range and replay reads.
+Vector commands are `VADD`, `VSEARCH`, and `VDEL`; semantic caching uses
+`SEMANTIC.SET prompt response [EX seconds]` and
+`SEMANTIC.GET prompt [THRESHOLD value]`.
 
 ## Test
 
