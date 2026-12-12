@@ -62,6 +62,26 @@ public final class RdbSnapshotter implements AutoCloseable {
 
     private synchronized void saveSnapshot(List<ShardedStore.EntrySnapshot> entries) throws IOException {
         Files.createDirectories(path.getParent());
+        byte[] snapshot = encodeSnapshot(entries);
+        try (FileChannel output = FileChannel.open(temporaryPath, StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            ByteBuffer data = ByteBuffer.wrap(snapshot);
+            while (data.hasRemaining()) output.write(data);
+            output.force(true);
+        }
+        try {
+            Files.move(temporaryPath, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException exception) {
+            Files.move(temporaryPath, path, StandardCopyOption.REPLACE_EXISTING);
+        }
+        lastSave.set(System.currentTimeMillis() / 1000L);
+    }
+
+    public byte[] snapshotBytes(ShardedStore store) throws IOException {
+        return encodeSnapshot(store.snapshotEntries());
+    }
+
+    private static byte[] encodeSnapshot(List<ShardedStore.EntrySnapshot> entries) throws IOException {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         try (DataOutputStream output = new DataOutputStream(payload)) {
             output.write(MAGIC);
@@ -77,18 +97,7 @@ public final class RdbSnapshotter implements AutoCloseable {
             output.writeInt((int) crc.getValue());
             output.flush();
         }
-        try (FileChannel output = FileChannel.open(temporaryPath, StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            ByteBuffer data = ByteBuffer.wrap(completeSnapshot.toByteArray());
-            while (data.hasRemaining()) output.write(data);
-            output.force(true);
-        }
-        try {
-            Files.move(temporaryPath, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException exception) {
-            Files.move(temporaryPath, path, StandardCopyOption.REPLACE_EXISTING);
-        }
-        lastSave.set(System.currentTimeMillis() / 1000L);
+        return completeSnapshot.toByteArray();
     }
 
     public CompletableFuture<Void> saveAsync(ShardedStore store) {
@@ -113,6 +122,24 @@ public final class RdbSnapshotter implements AutoCloseable {
     public boolean load(ShardedStore store) throws IOException {
         if (!Files.exists(path)) return false;
         byte[] contents = Files.readAllBytes(path);
+        List<ShardedStore.EntrySnapshot> entries = decodeSnapshot(contents);
+        for (ShardedStore.EntrySnapshot entry : entries) {
+            store.restore(entry.key(), entry.value(), entry.expiresAt());
+        }
+        lastSave.set(Files.getLastModifiedTime(path).toMillis() / 1000L);
+        return true;
+    }
+
+    public void loadBytes(byte[] contents, ShardedStore store) throws IOException {
+        List<ShardedStore.EntrySnapshot> entries = decodeSnapshot(contents);
+        store.flushAll();
+        for (ShardedStore.EntrySnapshot entry : entries) {
+            store.restore(entry.key(), entry.value(), entry.expiresAt());
+        }
+        lastSave.set(System.currentTimeMillis() / 1000L);
+    }
+
+    private static List<ShardedStore.EntrySnapshot> decodeSnapshot(byte[] contents) throws IOException {
         if (contents.length < MAGIC.length + Integer.BYTES * 2) throw new IOException("RDB snapshot is truncated");
         int dataLength = contents.length - Integer.BYTES;
         int expected = new DataInputStream(new ByteArrayInputStream(contents, dataLength, Integer.BYTES)).readInt();
@@ -125,13 +152,13 @@ public final class RdbSnapshotter implements AutoCloseable {
             if (!java.util.Arrays.equals(MAGIC, magic)) throw new IOException("Invalid RDB snapshot header");
             int count = input.readInt();
             if (count < 0 || count > MAX_ELEMENTS) throw new IOException("Invalid RDB entry count: " + count);
-            for (int i = 0; i < count; i++) readEntry(input, store);
+            List<ShardedStore.EntrySnapshot> entries = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) entries.add(readEntry(input));
             if (input.available() != 0) throw new IOException("Unexpected trailing data in RDB snapshot");
+            return entries;
         } catch (RuntimeException exception) {
             throw new IOException("Invalid RDB snapshot content", exception);
         }
-        lastSave.set(Files.getLastModifiedTime(path).toMillis() / 1000L);
-        return true;
     }
 
     public long lastSave() {
@@ -190,7 +217,7 @@ public final class RdbSnapshotter implements AutoCloseable {
         }
     }
 
-    private static void readEntry(DataInputStream input, ShardedStore store) throws IOException {
+    private static ShardedStore.EntrySnapshot readEntry(DataInputStream input) throws IOException {
         String key = readText(input);
         long expiresAt = input.readLong();
         int type = input.readUnsignedByte();
@@ -243,7 +270,7 @@ public final class RdbSnapshotter implements AutoCloseable {
             }
             default -> throw new IOException("Unknown RDB value type: " + type);
         };
-        store.restore(key, value, expiresAt);
+        return new ShardedStore.EntrySnapshot(key, value, expiresAt);
     }
 
     private static int readCount(DataInputStream input) throws IOException {

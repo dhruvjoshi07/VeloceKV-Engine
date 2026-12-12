@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -77,6 +78,30 @@ class PersistenceTest {
         try (ShardedStore restored = new ShardedStore(1);
              RdbSnapshotter snapshotter = new RdbSnapshotter(snapshotFile)) {
             assertThrows(IOException.class, () -> snapshotter.load(restored));
+        }
+    }
+
+    @Test
+    void rdbBytesRoundTripAndRejectCorruptionBeforeReplacingState() throws Exception {
+        byte[] snapshot;
+        try (ShardedStore source = new ShardedStore(1);
+             RdbSnapshotter snapshotter = new RdbSnapshotter(directory.resolve("unused.rdb"))) {
+            source.set("replicated", "value");
+            snapshot = snapshotter.snapshotBytes(source);
+        }
+
+        try (ShardedStore restored = new ShardedStore(1);
+             RdbSnapshotter snapshotter = new RdbSnapshotter(directory.resolve("unused.rdb"))) {
+            restored.set("obsolete", "keep-until-valid-snapshot");
+            snapshotter.loadBytes(snapshot, restored);
+            assertEquals("value", restored.get("replicated"));
+            assertNull(restored.get("obsolete"));
+
+            restored.set("still-present", "value");
+            byte[] corrupt = snapshot.clone();
+            corrupt[10] ^= 0x01;
+            assertThrows(IOException.class, () -> snapshotter.loadBytes(corrupt, restored));
+            assertEquals("value", restored.get("still-present"));
         }
     }
 

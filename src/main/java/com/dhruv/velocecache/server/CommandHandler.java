@@ -2,6 +2,8 @@ package com.dhruv.velocecache.server;
 
 import com.dhruv.velocecache.ai.AiCommandService;
 import com.dhruv.velocecache.ai.HnswIndex;
+import com.dhruv.velocecache.cluster.GossipClusterService;
+import com.dhruv.velocecache.cluster.ReplicationManager;
 import com.dhruv.velocecache.protocol.RespEncoder;
 import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
@@ -38,37 +40,51 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     private final RdbSnapshotter snapshotter;
     private final PubSubBroker pubSubBroker;
     private final AiCommandService aiCommandService;
+    private final ReplicationManager replicationManager;
+    private final GossipClusterService gossipClusterService;
     private final Executor commandExecutor;
+    private final boolean replicationStream;
     private final ClientSession session = new ClientSession();
     private final Deque<List<String>> requestQueue = new ArrayDeque<>();
     private boolean commandInFlight;
 
     public CommandHandler(ShardedStore store) {
-        this(store, null, null, new PubSubBroker(), Runnable::run);
+        this(store, null, null, new PubSubBroker(), null, null, null, false, Runnable::run);
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter) {
-        this(store, aofLogger, snapshotter, new PubSubBroker(), Runnable::run);
+        this(store, aofLogger, snapshotter, new PubSubBroker(), null, null, null, false, Runnable::run);
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
                           PubSubBroker pubSubBroker) {
-        this(store, aofLogger, snapshotter, pubSubBroker, Runnable::run);
+        this(store, aofLogger, snapshotter, pubSubBroker, null, null, null, false, Runnable::run);
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
                           PubSubBroker pubSubBroker, Executor commandExecutor) {
-        this(store, aofLogger, snapshotter, pubSubBroker, null, commandExecutor);
+        this(store, aofLogger, snapshotter, pubSubBroker, null, null, null, false, commandExecutor);
     }
 
     public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
                           PubSubBroker pubSubBroker, AiCommandService aiCommandService,
                           Executor commandExecutor) {
+        this(store, aofLogger, snapshotter, pubSubBroker, aiCommandService,
+                null, null, false, commandExecutor);
+    }
+
+    public CommandHandler(ShardedStore store, AofLogger aofLogger, RdbSnapshotter snapshotter,
+                          PubSubBroker pubSubBroker, AiCommandService aiCommandService,
+                          ReplicationManager replicationManager, GossipClusterService gossipClusterService,
+                          boolean replicationStream, Executor commandExecutor) {
         this.store = store;
         this.aofLogger = aofLogger;
         this.snapshotter = snapshotter;
         this.pubSubBroker = java.util.Objects.requireNonNull(pubSubBroker);
         this.aiCommandService = aiCommandService;
+        this.replicationManager = replicationManager;
+        this.gossipClusterService = gossipClusterService;
+        this.replicationStream = replicationStream;
         this.commandExecutor = java.util.Objects.requireNonNull(commandExecutor);
     }
 
@@ -94,6 +110,12 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             return;
         }
         String op = cmd.get(0).toUpperCase(Locale.ROOT);
+        if (!replicationStream && replicationManager != null && replicationManager.isReadOnly()
+                && isMutation(op)) {
+            ctx.write(RespEncoder.error(ctx.alloc(), "READONLY You can't write against a read only replica"));
+            completeCurrentCommand(ctx);
+            return;
+        }
         if (session.inPubSubMode() && !isAllowedInPubSubMode(op)) {
             ctx.write(RespEncoder.error(ctx.alloc(), "ERR Can't execute '" + op + "': only (P|S)SUBSCRIBE, "
                     + "UNSUBSCRIBE, PING, QUIT allowed in this context"));
@@ -212,7 +234,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     }
 
     private ByteBuf executeWithCommandGate(ChannelHandlerContext ctx, List<String> cmd, String op) {
-        return op.equals("SAVE") || op.equals("BGREWRITEAOF")
+        return op.equals("SAVE") || op.equals("BGREWRITEAOF") || op.equals("PSYNC")
                 ? store.executeAtomically(() -> executeCommand(ctx, cmd))
                 : store.withCommandLock(() -> executeCommand(ctx, cmd));
     }
@@ -232,6 +254,16 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     }
 
     private void completeWithResponse(ChannelHandlerContext ctx, ByteBuf response) {
+        if (replicationStream) {
+            boolean applied = response.isReadable() && response.getByte(response.readerIndex()) != '-';
+            response.release();
+            runOnChannel(ctx, () -> {
+                if (applied && replicationManager != null) replicationManager.replicationApplied();
+                else ctx.close();
+                completeCurrentCommand(ctx);
+            });
+            return;
+        }
         runOnChannel(ctx, () -> {
             if (ctx.channel().isActive()) ctx.writeAndFlush(response);
             else response.release();
@@ -240,6 +272,15 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
     }
 
     private void completeFailure(ChannelHandlerContext ctx, Throwable failure) {
+        if (replicationStream) {
+            System.err.println("Replication command failed: " + failure.getMessage());
+            runOnChannel(ctx, () -> {
+                requestQueue.clear();
+                commandInFlight = false;
+                ctx.close();
+            });
+            return;
+        }
         runOnChannel(ctx, () -> {
             String message = failure.getMessage();
             if (message == null || message.isBlank()) message = failure.getClass().getSimpleName();
@@ -738,6 +779,55 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 }
                 yield RespEncoder.bulkString(alloc, aiCommandService.semanticGet(cmd.get(1), threshold));
             }
+            case "REPLICAOF" -> {
+                if (replicationManager == null) yield RespEncoder.error(alloc, "ERR replication is not configured");
+                if (cmd.size() == 3 && cmd.get(1).equalsIgnoreCase("NO")
+                        && cmd.get(2).equalsIgnoreCase("ONE")) {
+                    replicationManager.promoteToMaster();
+                    yield RespEncoder.simpleString(alloc, "OK");
+                }
+                if (cmd.size() != 3) {
+                    yield RespEncoder.error(alloc, "ERR usage: REPLICAOF <host> <port> | REPLICAOF NO ONE");
+                }
+                int port = Integer.parseInt(cmd.get(2));
+                replicationManager.replicateOf(cmd.get(1), port);
+                if (gossipClusterService != null) gossipClusterService.addPeer(cmd.get(1), port);
+                yield RespEncoder.simpleString(alloc, "OK");
+            }
+            case "REPLCONF" -> {
+                if (replicationManager == null) yield RespEncoder.error(alloc, "ERR replication is not configured");
+                if (cmd.size() != 3 || !cmd.get(1).equalsIgnoreCase("listening-port")) {
+                    yield RespEncoder.error(alloc, "ERR unsupported REPLCONF option");
+                }
+                int port = Integer.parseInt(cmd.get(2));
+                if (port < 1 || port > 65_535) throw new IllegalArgumentException("invalid listening port");
+                replicationManager.registerReplica(ctx.channel(), port);
+                yield RespEncoder.simpleString(alloc, "OK");
+            }
+            case "PSYNC" -> {
+                if (cmd.size() != 3) yield RespEncoder.error(alloc, "ERR wrong number of arguments for 'psync'");
+                if (replicationManager == null) yield RespEncoder.error(alloc, "ERR replication is not configured");
+                long offset = Long.parseLong(cmd.get(2));
+                replicationManager.handlePsync(ctx, cmd.get(1), offset);
+                yield alloc.buffer(0);
+            }
+            case "GOSSIP" -> {
+                if (gossipClusterService == null) yield RespEncoder.error(alloc, "ERR cluster is not configured");
+                yield gossipClusterService.handleGossip(ctx, cmd);
+            }
+            case "VOTE_REQ" -> {
+                if (gossipClusterService == null) yield RespEncoder.error(alloc, "ERR cluster is not configured");
+                yield gossipClusterService.handleVoteRequest(ctx, cmd);
+            }
+            case "CLUSTER" -> {
+                if (gossipClusterService == null) yield RespEncoder.error(alloc, "ERR cluster is not configured");
+                if (cmd.size() != 4 || !cmd.get(1).equalsIgnoreCase("MEET")) {
+                    yield RespEncoder.error(alloc, "ERR usage: CLUSTER MEET <host> <port>");
+                }
+                int port = Integer.parseInt(cmd.get(3));
+                gossipClusterService.addPeer(cmd.get(2), port);
+                yield RespEncoder.simpleString(alloc, "OK");
+            }
             default -> RespEncoder.error(alloc, "ERR unknown command '" + op + "'");
             };
         } catch (WrongTypeException e) {
@@ -756,7 +846,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             System.err.println("Persistence write failed: " + e.getMessage());
         }
 
-        if (aofLogger != null && isMutation(op) && !op.equals("MSET") && !op.equals("XADD") && response.isReadable()
+        if (aofLogger != null && isAofMutation(op) && !op.equals("MSET") && !op.equals("XADD") && response.isReadable()
                 && response.getByte(response.readerIndex()) != '-') {
             if (!op.equals("SET") || response.getByte(response.readerIndex()) == '+') {
                 try {
@@ -768,7 +858,49 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
                 }
             }
         }
+        if (replicationManager != null && isMutation(op) && response.isReadable()
+                && response.getByte(response.readerIndex()) != '-'
+                && (!op.equals("SET") || response.getByte(response.readerIndex()) == '+')) {
+            for (List<String> replicatedCommand : commandsForReplication(op, cmd, response)) {
+                replicationManager.propagate(replicatedCommand, ctx.channel());
+            }
+        }
         return response;
+    }
+
+    private List<List<String>> commandsForReplication(String op, List<String> cmd, ByteBuf response) {
+        if (op.equals("SET")) {
+            List<List<String>> commands = new ArrayList<>();
+            commands.add(List.of("SET", cmd.get(1), cmd.get(2)));
+            long expiresAt = store.getExpireAt(cmd.get(1));
+            if (expiresAt > 0) commands.add(List.of("PEXPIREAT", cmd.get(1), Long.toString(expiresAt)));
+            return commands;
+        }
+        if (op.equals("EXPIRE") || op.equals("PEXPIRE") || op.equals("PEXPIREAT")) {
+            long expiresAt = store.getExpireAt(cmd.get(1));
+            return expiresAt > 0
+                    ? List.of(List.of("PEXPIREAT", cmd.get(1), Long.toString(expiresAt)))
+                    : List.of(List.of("DEL", cmd.get(1)));
+        }
+        if (op.equals("XADD")) {
+            String generatedId = bulkStringValue(response);
+            List<String> replicated = new ArrayList<>(cmd);
+            replicated.set(2, generatedId);
+            return List.of(List.copyOf(replicated));
+        }
+        return List.of(cmd);
+    }
+
+    private static String bulkStringValue(ByteBuf response) {
+        int start = response.readerIndex();
+        int end = response.writerIndex();
+        if (response.getByte(start) != '$') throw new IllegalStateException("Expected bulk-string response");
+        int lineEnd = response.indexOf(start, end, (byte) '\n');
+        if (lineEnd < 0) throw new IllegalStateException("Malformed bulk-string response");
+        int length = Integer.parseInt(response.toString(start + 1, lineEnd - start - 2, StandardCharsets.US_ASCII));
+        int valueStart = lineEnd + 1;
+        if (length < 0 || valueStart + length > end) throw new IllegalStateException("Malformed bulk-string response");
+        return response.toString(valueStart, length, StandardCharsets.UTF_8);
     }
 
     @Override
@@ -852,6 +984,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
         pubSubBroker.unsubscribeAll(ctx.channel());
         session.clearSubscriptions();
         requestQueue.clear();
+        if (replicationManager != null) replicationManager.removeReplica(ctx.channel());
         super.channelInactive(ctx);
     }
 
@@ -860,9 +993,14 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
             case "SET", "MSET", "INCR", "DECR", "DEL", "FLUSHALL",
                     "LPUSH", "RPUSH", "LPOP", "RPOP", "HSET", "HDEL",
                     "SADD", "SREM", "ZADD", "ZREM", "EXPIRE", "PEXPIRE",
-                    "PEXPIREAT", "PERSIST", "XADD" -> true;
+                    "PEXPIREAT", "PERSIST", "XADD", "VADD", "VDEL", "SEMANTIC.SET" -> true;
             default -> false;
         };
+    }
+
+    private static boolean isAofMutation(String command) {
+        return isMutation(command) && !command.equals("VADD") && !command.equals("VDEL")
+                && !command.equals("SEMANTIC.SET");
     }
 
     private java.util.concurrent.CompletableFuture<Void> backgroundSaveSnapshot() {
@@ -890,7 +1028,7 @@ public class CommandHandler extends SimpleChannelInboundHandler<List<String>> {
         return List.of(cmd);
     }
 
-    private static List<List<String>> aofSnapshotCommands(List<ShardedStore.EntrySnapshot> entries) {
+    public static List<List<String>> aofSnapshotCommands(List<ShardedStore.EntrySnapshot> entries) {
         List<List<String>> commands = new ArrayList<>();
         commands.add(List.of("FLUSHALL"));
         for (ShardedStore.EntrySnapshot entry : entries) {

@@ -1,6 +1,8 @@
 package com.dhruv.velocecache;
 
 import com.dhruv.velocecache.ai.AiCommandService;
+import com.dhruv.velocecache.cluster.GossipClusterService;
+import com.dhruv.velocecache.cluster.ReplicationManager;
 import com.dhruv.velocecache.protocol.RespDecoder;
 import com.dhruv.velocecache.persistence.AofLogger;
 import com.dhruv.velocecache.persistence.RdbSnapshotter;
@@ -27,11 +29,12 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import picocli.CommandLine;
 import picocli.CommandLine.Option;
 
-import java.util.concurrent.Callable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 
 public class Main implements Callable<Integer> {
 
@@ -54,6 +57,14 @@ public class Main implements Callable<Integer> {
             description = "Optional directory containing all-MiniLM-L6-v2.onnx and vocab.txt")
     private Path onnxModelDirectory;
 
+    @Option(names = "--seeds", split = ",",
+            description = "Comma-separated cluster seed addresses (host:port)")
+    private List<String> seeds = new ArrayList<>();
+
+    @Option(names = "--cluster-node-timeout",
+            description = "Cluster peer failure timeout in milliseconds (default: 4000)")
+    private long clusterNodeTimeoutMs = 4_000;
+
     @Override
     public Integer call() throws Exception {
         boolean useEpoll = Epoll.isAvailable();
@@ -69,12 +80,24 @@ public class Main implements Callable<Integer> {
         EventExecutorGroup commandWorkers = new DefaultEventExecutorGroup(
                 Math.max(2, Runtime.getRuntime().availableProcessors()));
         AiCommandService aiCommandService = null;
+        ReplicationManager replicationManager = null;
+        GossipClusterService gossipClusterService = null;
 
         try {
             aiCommandService = AiCommandService.create(store, onnxModelDirectory);
             AiCommandService commandService = aiCommandService;
+            replicationManager = new ReplicationManager(store, snapshotter,
+                    aofLogger, commandService, pubSubBroker, commandWorkers, port);
             recover(store, aofLogger, snapshotter);
-            store.setEvictionListener(key -> aofLogger.appendFromShard(List.of("DEL", key)));
+            gossipClusterService = new GossipClusterService(
+                    port, clusterNodeTimeoutMs, replicationManager, seeds);
+            ReplicationManager replication = replicationManager;
+            GossipClusterService gossip = gossipClusterService;
+            store.setEvictionListener(key -> {
+                List<String> deletion = List.of("DEL", key);
+                aofLogger.appendFromShard(deletion);
+                replication.propagate(deletion, null);
+            });
             ServerBootstrap bootstrap = new ServerBootstrap();
             bootstrap.group(boss, workers)
                     .channel(useEpoll ? EpollServerSocketChannel.class : NioServerSocketChannel.class)
@@ -87,7 +110,8 @@ public class Main implements Callable<Integer> {
                             channel.pipeline()
                                     .addLast(new RespDecoder())
                                     .addLast(new CommandHandler(store, aofLogger, snapshotter,
-                                            pubSubBroker, commandService, commandWorkers));
+                                            pubSubBroker, commandService, replication,
+                                            gossip, false, commandWorkers));
                         }
                     });
 
@@ -96,6 +120,8 @@ public class Main implements Callable<Integer> {
                     port, useEpoll ? "Linux-epoll" : "Java-NIO", store.getShardCount());
             future.channel().closeFuture().sync();
         } finally {
+            if (gossipClusterService != null) gossipClusterService.close();
+            if (replicationManager != null) replicationManager.close();
             commandWorkers.shutdownGracefully().syncUninterruptibly();
             workers.shutdownGracefully().syncUninterruptibly();
             boss.shutdownGracefully().syncUninterruptibly();

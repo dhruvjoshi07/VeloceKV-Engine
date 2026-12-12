@@ -20,6 +20,8 @@ A Redis-compatible, sharded in-memory key-value server written in Java 21.
 - Passive and background TTL expiry, estimated-memory limits, and LRU/LFU eviction
 - RESP append-only logging and CRC32-checked binary snapshots
 - SIMD-accelerated vector math, approximate HNSW vector search, and semantic prompt caching
+- Asynchronous master-replica replication with partial/full synchronization and replica read-only mode
+- Seed-based gossip heartbeats, failure detection, and majority-vote replica promotion
 
 ## Requirements
 
@@ -45,6 +47,15 @@ java --enable-preview --enable-native-access=ALL-UNNAMED \
   --port 6379 --shards 8 --maxmemory 67108864 \
   --eviction allkeys-lru --data-dir ./data
 ```
+
+For cluster mode, provide known peers using `--seeds host1:port1,host2:port2`
+and configure the failure timeout with `--cluster-node-timeout 4000` (milliseconds).
+Use `REPLICAOF <host> <port>` to follow a master, `REPLICAOF NO ONE` to promote
+manually, and `CLUSTER MEET <host> <port>` to add a gossip peer at runtime.
+Replicas reject client writes with `READONLY`; master writes are streamed to
+connected replicas, with RDB full sync and backlog-based partial sync on reconnect.
+Automatic promotion requires votes from a majority of the nodes known to the
+cluster.
 
 Available eviction policies are `allkeys-lru` (default), `volatile-lru`,
 `allkeys-lfu`, and `noeviction`. Set `--maxmemory 0` for no configured limit.
